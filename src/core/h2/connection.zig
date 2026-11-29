@@ -1125,6 +1125,13 @@ pub const Connection = struct {
         const id = s.id;
         const max_frame = writer.peerMaxFrame();
         var off: usize = 0;
+        // Drop the emitted bytes even if a later frame fails, so a retry neither resends them nor debits the
+        // windows twice.
+        defer if (off > 0) {
+            const rest = s.send_pending.items.len - off;
+            std.mem.copyForwards(u8, s.send_pending.items[0..rest], s.send_pending.items[off..]);
+            s.send_pending.shrinkRetainingCapacity(rest);
+        };
         while (off < s.send_pending.items.len) {
             const stream_room: i64 = s.send_window;
             const conn_room: i64 = self.conn_send_window;
@@ -1143,13 +1150,8 @@ pub const Connection = struct {
                 s.sendApply(true);
             }
         }
-        // Drop the bytes we emitted; keep what the window could not admit.
-        if (off > 0) {
-            const rest = s.send_pending.items.len - off;
-            std.mem.copyForwards(u8, s.send_pending.items[0..rest], s.send_pending.items[off..]);
-            s.send_pending.shrinkRetainingCapacity(rest);
-        }
-        if (s.send_pending.items.len == 0 and s.send_end_pending) {
+        if (off < s.send_pending.items.len) return;
+        if (s.send_end_pending) {
             if (s.send_trailers) |block| {
                 try writer.frameHeaderBlock(id, block, true);
                 self.gpa.free(block);
@@ -2656,6 +2658,53 @@ test "trailer framing can resume after each writer allocation failure" {
                 else => {},
             }
         }
+        try testing.expectEqual(@as(usize, 1), endings);
+        if (!failing.has_induced_failure) break;
+    }
+    try testing.expect(failures >= 2);
+}
+
+test "DATA flushing can resume after each writer allocation failure" {
+    const body = "x" ** 60000;
+    var failures: usize = 0;
+    for (0..8) |fail_index| {
+        var failing = testing.FailingAllocator.init(testing.allocator, .{});
+        var writer = writer_mod.Writer.init(failing.allocator(), .client);
+        defer writer.deinit();
+        var conn = Connection.init(testing.allocator, .client);
+        defer conn.deinit();
+        try writer.sendPreface(&.{});
+        const id = try writer.sendRequest("POST", "/", "https", "example.org", &.{}, false);
+        failing.fail_index = failing.alloc_index + fail_index;
+        failing.resize_fail_index = failing.resize_index;
+        conn.sendStreamData(&writer, id, body, true) catch |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            const sent: usize = @intCast(65535 - conn.connSendWindow());
+            try testing.expectEqual(body.len - sent, conn.streamPendingBytes(id).?);
+            failing.fail_index = std.math.maxInt(usize);
+            failing.resize_fail_index = std.math.maxInt(usize);
+            try conn.flushSendable(&writer);
+            failures += 1;
+        };
+        try testing.expectEqual(@as(i32, 65535 - body.len), conn.connSendWindow());
+        try testing.expect(!conn.hasPendingSend());
+
+        var peer = Connection.init(testing.allocator, .server);
+        defer peer.deinit();
+        try peer.feed(writer.pending());
+        var received: std.ArrayList(u8) = .empty;
+        defer received.deinit(testing.allocator);
+        var endings: usize = 0;
+        while (true) {
+            switch (try peer.nextEvent()) {
+                .need_data => break,
+                .data => |d| try received.appendSlice(testing.allocator, d.data),
+                .end_of_message => endings += 1,
+                .rst_stream, .goaway => return error.TestUnexpectedResult,
+                else => {},
+            }
+        }
+        try testing.expectEqualStrings(body, received.items);
         try testing.expectEqual(@as(usize, 1), endings);
         if (!failing.has_induced_failure) break;
     }
