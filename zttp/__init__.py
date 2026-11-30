@@ -38,7 +38,7 @@ from zttp.error_codes import H2ErrorCode
 from zttp.results import CloseInfo, DatagramHeader, LocalConnectionId, OutboundDatagram, SessionTicket
 from zttp.settings import H2Settings
 
-H1Event = Request | Response | Data | EndOfMessage | NeedData | ConnectionClosed
+H1Event = Request | Response | Data | EndOfMessage | NeedData | ConnectionClosed | SwitchedProtocol
 H2Event = Request | Response | Data | EndOfMessage | RstStream | GoAway | Settings | Ping | WindowUpdate | NeedData
 H3Event = Request | Response | Data | EndOfMessage | RstStream | GoAway | Settings | NeedData | ConnectionClosed
 

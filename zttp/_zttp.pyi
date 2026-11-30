@@ -229,7 +229,7 @@ NEED_DATA: Final[NeedData]
 CONNECTION_CLOSED: Final[ConnectionClosed]
 SWITCHED_PROTOCOL: Final[SwitchedProtocol]
 
-H1Event = Request | Response | Data | EndOfMessage | NeedData | ConnectionClosed
+H1Event = Request | Response | Data | EndOfMessage | NeedData | ConnectionClosed | SwitchedProtocol
 H2Event = Request | Response | Data | EndOfMessage | RstStream | GoAway | Settings | Ping | WindowUpdate | NeedData
 H3Event = Request | Response | Data | EndOfMessage | RstStream | GoAway | Settings | NeedData | ConnectionClosed
 
@@ -349,7 +349,7 @@ class H1Connection(Connection):
     def next_event(self) -> H1Event:
         """Return the next parse event, or the `NEED_DATA` sentinel if more bytes are needed."""
 
-    def receive_event(self, data: Buffer, /) -> H1Event:
+    def receive_event(self, data: Buffer, /) -> Request | Response | Data | EndOfMessage | NeedData | ConnectionClosed:
         """Feed a contiguous buffer and return the first available event, or `NEED_DATA`."""
 
     def data_to_send(self) -> bytes:

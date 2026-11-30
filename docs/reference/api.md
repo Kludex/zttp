@@ -161,7 +161,7 @@ def handle(conn: zttp.H1Connection) -> None:
     match event := conn.next_event():
         case zttp.Request() | zttp.Response() | zttp.Data() | zttp.EndOfMessage():
             ...
-        case zttp.NeedData() | zttp.ConnectionClosed():
+        case zttp.NeedData() | zttp.ConnectionClosed() | zttp.SwitchedProtocol():
             ...
         case _:
             assert_never(event)
