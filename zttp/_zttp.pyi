@@ -151,14 +151,14 @@ class EndOfMessage:
 
 @final
 class RstStream:
-    """An HTTP/2 `RST_STREAM`: the peer cancelled a stream, or zttp rejected one.
+    """A cancelled stream: an HTTP/2 `RST_STREAM`, or an HTTP/3 `RESET_STREAM` / `STOP_SENDING`.
 
-    When zttp rejects a stream, `next_event()` queues the `RST_STREAM` frame for `data_to_send()` as it returns
-    this event.
+    When zttp rejects an HTTP/2 stream, `next_event()` queues the `RST_STREAM` frame for `data_to_send()` as it
+    returns this event.
 
     Attributes:
-        stream_id: The cancelled stream.
-        error_code: The RFC 9113 error code.
+        stream_id: The cancelled stream (62-bit on HTTP/3).
+        error_code: The RFC 9113 (HTTP/2) or RFC 9114 (HTTP/3) error code.
     """
 
     stream_id: int
@@ -166,12 +166,12 @@ class RstStream:
 
 @final
 class GoAway:
-    """An HTTP/2 `GOAWAY`: the peer is shutting the connection down.
+    """An HTTP/2 or HTTP/3 `GOAWAY`: the peer is shutting the connection down.
 
     Attributes:
-        last_stream_id: The highest stream the peer will still process.
-        error_code: The RFC 9113 error code.
-        debug: Optional opaque debug data, or `b""`.
+        last_stream_id: The highest stream the peer will still process (on HTTP/3, the GOAWAY identifier).
+        error_code: The RFC 9113 error code; always `0` on HTTP/3, whose GOAWAY carries none.
+        debug: Optional opaque debug data, or `b""`; always `b""` on HTTP/3.
     """
 
     last_stream_id: int
@@ -180,7 +180,7 @@ class GoAway:
 
 @final
 class Settings:
-    """An HTTP/2 `SETTINGS` frame from the peer. zttp acks it for you.
+    """The peer's `SETTINGS`. zttp acks an HTTP/2 frame for you; HTTP/3 settings are not acknowledged.
 
     Attributes:
         params: The settings as `(identifier, value)` integer pairs; see

@@ -148,8 +148,9 @@ A connection only ever yields the events its protocol has, and its
 | `H2Connection` | `zttp.H2Event` |
 | `H3Connection` | `zttp.H3Event` |
 
-`Event` is the union of the three. Annotate against the per-protocol union when you
-handle one protocol, so a type checker can tell you the `match` covers every event:
+`Event` is the union of the three. Annotate the connection with its protocol class,
+so a type checker narrows `next_event()` to that protocol's union and can tell you
+when the `match` covers every event:
 
 ```python
 from typing import assert_never
