@@ -395,9 +395,8 @@ print(conn.trailing_data())
 
 After the `Response` and its `EndOfMessage`, `next_event()` returns
 `zttp.SWITCHED_PROTOCOL`, every time. `trailing_data()` hands back the bytes that
-arrived after the head, here the start of the TLS handshake to `example.com`. Each
-byte is returned once, so pass them to the new protocol and read the rest from the
-transport yourself.
+arrived after the head, here the start of the TLS handshake to `example.com`. Pass
+them to the new protocol and read the rest from the transport yourself.
 
 A `2xx` to `CONNECT` has no body, so its `Content-Length` and `Transfer-Encoding`
 are ignored (RFC 9110 9.3.6). Any other status, such as `407 Proxy Authentication
@@ -464,6 +463,32 @@ protocol. Bytes the client sent early are still waiting in `trailing_data()`.
 
 Answer the request before you call `start_next_cycle()`: once the next cycle has
 started, the connection can no longer switch.
+
+### Letting another library answer (server)
+
+A WebSocket library usually sends the `101` itself, after your application accepts
+the connection. Then zttp doesn't switch: once the upgrade request is complete, take
+the bytes that followed it and give the connection to that library.
+
+```python
+import zttp
+
+conn = zttp.Connection(zttp.SERVER)
+conn.receive_data(
+    b"GET /chat HTTP/1.1\r\nHost: example.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
+    b"\x81\x05hello"
+)
+request = conn.next_event()
+
+print(conn.upgrade())
+print(conn.trailing_data())
+#> b'websocket'
+#> b'\x81\x05hello'
+```
+
+`trailing_data()` works this way on a server once a complete `Upgrade` or `CONNECT`
+request has been read. It changes nothing: stop using the connection and pass the
+request and these bytes to the library.
 
 ### What zttp enforces
 

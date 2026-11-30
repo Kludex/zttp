@@ -3352,22 +3352,25 @@ fn should_close(self_obj: ?*c.PyObject, _: ?*c.PyObject) callconv(.c) py.Object 
     return py.boolean(e.message.should_close);
 }
 
-/// Hand back the bytes received after the head that switched protocols, then every byte buffered since.
+/// The bytes received but not parsed, for the protocol that takes the connection over: after a switch, or on a
+/// server holding a complete request that offered an upgrade or asked for a tunnel, for a library that answers it.
 fn trailing_data(self_obj: ?*c.PyObject, _: ?*c.PyObject) callconv(.c) py.Object {
     const self: *ConnectionObject = @ptrCast(self_obj.?);
     const e = h1(self) orelse return null;
-    if (!e.reader.switched()) {
-        return py.raise(exceptions.LocalProtocolError, "trailing_data() is only available once the connection switched protocols");
+    const switching_request = e.message.upgrade_obj != null or std.mem.eql(u8, e.message.framingMethod(), "CONNECT");
+    const handed_off = e.reader.role == .server and e.reader.messageDone() and switching_request;
+    if (!e.reader.switched() and !handed_off) {
+        return py.raise(
+            exceptions.LocalProtocolError,
+            "trailing_data() needs a switched connection, or a complete Upgrade or CONNECT request on a server",
+        );
     }
-    // Copy before consuming, so a failed allocation loses no bytes.
     const buffered = e.reader.trailingData();
     const stashed = e.pending.bytes;
     const out = c.PyBytes_FromStringAndSize(null, @intCast(buffered.len + stashed.len)) orelse return null;
     const dst: [*]u8 = @ptrCast(c.PyBytes_AsString(out));
     @memcpy(dst[0..buffered.len], buffered);
     @memcpy(dst[buffered.len..][0..stashed.len], stashed);
-    e.reader.consumeTrailingData();
-    if (e.pending.hasData()) e.pending.clear();
     return out;
 }
 
@@ -3590,7 +3593,7 @@ var h1_methods = [_]py.MethodDef{
     .{ .ml_name = "send_data", .ml_meth = lockedConnectionMethod(send_data), .ml_flags = c.METH_O, .ml_doc = "Serialize a run of body bytes (chunk-framed if the head was chunked)." },
     .{ .ml_name = "end_message", .ml_meth = lockedConnectionMethod(end_message), .ml_flags = c.METH_VARARGS, .ml_doc = "End the outgoing message: end_message(trailers=None)." },
     .{ .ml_name = "should_close", .ml_meth = lockedConnectionMethod(should_close), .ml_flags = c.METH_NOARGS, .ml_doc = "Whether the connection must close after the last request/response (Connection: close / HTTP/1.0 / close-delimited response). Covers both the head parsed from the peer and one serialized locally." },
-    .{ .ml_name = "trailing_data", .ml_meth = lockedConnectionMethod(trailing_data), .ml_flags = c.METH_NOARGS, .ml_doc = "Return the bytes received after the head that switched protocols (a 101, or a 2xx to CONNECT). Each byte is returned once." },
+    .{ .ml_name = "trailing_data", .ml_meth = lockedConnectionMethod(trailing_data), .ml_flags = c.METH_NOARGS, .ml_doc = "Return the bytes received but not parsed, for the protocol that takes the connection over: after a switch (a 101, or a 2xx to CONNECT), or on a server holding a complete Upgrade or CONNECT request." },
     .{ .ml_name = "upgrade", .ml_meth = lockedConnectionMethod(upgrade), .ml_flags = c.METH_NOARGS, .ml_doc = "The last request's Upgrade value if it asked to upgrade (Connection: upgrade), else None." },
     .{ .ml_name = null, .ml_meth = null, .ml_flags = 0, .ml_doc = null },
 };

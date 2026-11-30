@@ -227,7 +227,7 @@ def test_client_switches_to_a_tunnel_after_a_2xx_to_connect() -> None:
     assert isinstance(conn.next_event(), zttp.EndOfMessage)
     _assert_switched(conn)
     assert conn.trailing_data() == b"TUNNEL-BYTES"
-    assert conn.trailing_data() == b""
+    assert conn.trailing_data() == b"TUNNEL-BYTES"
     with pytest.raises(zttp.LocalProtocolError, match="switched protocols"):
         conn.send_request(b"GET", b"/", b"HTTP/1.1", [(b"host", b"example.com")])
 
@@ -271,7 +271,7 @@ def test_client_keeps_http_after_a_non_2xx_to_connect() -> None:
     assert data.data == b"abc"
     assert isinstance(conn.next_event(), zttp.EndOfMessage)
     assert conn.next_event() is zttp.NEED_DATA
-    with pytest.raises(zttp.LocalProtocolError, match="only available once"):
+    with pytest.raises(zttp.LocalProtocolError, match="needs a switched connection"):
         conn.trailing_data()
     conn.start_next_cycle()
 
@@ -421,8 +421,6 @@ def test_server_refuses_framing_headers_on_a_2xx_to_connect() -> None:
     with pytest.raises(zttp.LocalProtocolError):
         conn.send_response(200, [(b"content-length", b"0")])
     assert conn.data_to_send() == b""
-    with pytest.raises(zttp.LocalProtocolError, match="only available once"):
-        conn.trailing_data()
 
 
 def test_server_keeps_http_after_a_non_2xx_to_connect() -> None:
@@ -726,6 +724,44 @@ def test_server_sends_100_continue_before_a_101_to_a_request_that_expects_it() -
     conn.send_informational(100)
     conn.send_response(101, [(b"upgrade", b"websocket"), (b"connection", b"upgrade")])
     assert conn.next_event() is zttp.SWITCHED_PROTOCOL
+
+
+def test_server_hands_an_upgrade_request_to_a_library_that_answers_it() -> None:
+    conn = zttp.Connection(zttp.SERVER)
+    conn.receive_data(
+        b"GET /chat HTTP/1.1\r\nHost: example.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n\x81\x05hello"
+    )
+    assert isinstance(conn.next_event(), zttp.Request)
+    assert conn.upgrade() == b"websocket"
+    assert conn.trailing_data() == b"\x81\x05hello"
+    assert conn.data_to_send() == b""
+
+
+def test_server_hands_a_large_connect_read_to_a_library_that_answers_it() -> None:
+    tunnel = bytes(range(256)) * 64
+    conn = zttp.Connection(zttp.SERVER)
+    conn.receive_data(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n" + tunnel)
+    assert isinstance(conn.next_event(), zttp.Request)
+    assert conn.trailing_data() == tunnel
+
+
+def test_server_has_no_trailing_data_for_a_plain_request() -> None:
+    conn = zttp.Connection(zttp.SERVER)
+    conn.receive_data(b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")
+    assert isinstance(conn.next_event(), zttp.Request)
+    with pytest.raises(zttp.LocalProtocolError, match="needs a switched connection"):
+        conn.trailing_data()
+
+
+def test_server_has_no_trailing_data_before_the_upgrade_request_is_complete() -> None:
+    conn = zttp.Connection(zttp.SERVER)
+    conn.receive_data(
+        b"POST /chat HTTP/1.1\r\nHost: example.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"
+        b"Content-Length: 3\r\n\r\n"
+    )
+    assert isinstance(conn.next_event(), zttp.Request)
+    with pytest.raises(zttp.LocalProtocolError, match="needs a switched connection"):
+        conn.trailing_data()
 
 
 def test_expect_continue_present() -> None:

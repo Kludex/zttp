@@ -269,17 +269,10 @@ pub const Reader = struct {
         return self.state == .switched or self.switch_after_message;
     }
 
-    /// The bytes received after the head that switched protocols, including any fed since. The slice borrows the
-    /// input buffer and is valid until the next `feed`. Call `consumeTrailingData` once they are copied.
+    /// The bytes received but not yet parsed: after a switch, the new protocol's. The slice borrows the input
+    /// buffer and is valid until the next `feed`.
     pub fn trailingData(self: *const Reader) []const u8 {
-        std.debug.assert(self.state == .switched);
         return self.buf.items[self.consumed..];
-    }
-
-    /// Mark the bytes `trailingData` returned as handed over, so each byte is returned once.
-    pub fn consumeTrailingData(self: *Reader) void {
-        std.debug.assert(self.state == .switched);
-        self.consumed = self.buf.items.len;
     }
 
     /// Consume the connection semantics attached to the head event that was
@@ -892,11 +885,6 @@ test "client switches to a tunnel after a 2xx to CONNECT and ignores its framing
     try t.expect((try r.nextEvent()) == .switched_protocol);
     try t.expectEqualStrings("TUNNEL", r.trailingData());
     try t.expectEqualStrings("TUNNEL", r.trailingData());
-    r.consumeTrailingData();
-    try r.feed("MORE");
-    try t.expectEqualStrings("MORE", r.trailingData());
-    r.consumeTrailingData();
-    try t.expectEqualStrings("", r.trailingData());
     try t.expectError(error.MessageInProgress, r.reset());
 }
 

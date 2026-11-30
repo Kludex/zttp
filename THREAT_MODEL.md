@@ -286,7 +286,9 @@ them wrong can reintroduce a smuggling or DoS class that the core sidesteps.
    `SWITCHED_PROTOCOL`, and `receive_data()`, `start_next_cycle()` and every send
    raise `LocalProtocolError`. The integrator must call `trailing_data()` for the
    bytes that arrived after the head and hand them to the new protocol before
-   reading the transport again. A proxy that forwards the request or the `101`
+   reading the transport again. A server whose WebSocket library answers the
+   upgrade itself takes `trailing_data()` once the request is complete and stops
+   using the connection; it must not feed zttp again. A proxy that forwards the request or the `101`
    must strip the hop-by-hop `Connection`/`Upgrade` headers itself and send the
    ones its own hop's handshake needs.
 5. **HTTP/1.0 policy.** zttp's framing is version-agnostic. RFC rules such as

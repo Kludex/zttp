@@ -373,7 +373,11 @@ class H1Connection(Connection):
         """The request's `Upgrade` token if it asked to upgrade (`Connection: upgrade`), else `None`."""
 
     def trailing_data(self) -> bytes:
-        """Return the bytes received after the head that switched protocols, each byte once."""
+        """Return the bytes received but not parsed, for the protocol that takes the connection over.
+
+        Available after a switch, and on a server holding a complete `Upgrade` or `CONNECT` request,
+        for a library that answers the handshake itself.
+        """
 
 @final
 class H2Connection(Connection):
