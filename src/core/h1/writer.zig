@@ -14,6 +14,7 @@ const headers_mod = @import("headers.zig");
 const Header = events.Header;
 const responseIsBodyless = framing.responseIsBodyless;
 const responseForbidsTransferEncoding = framing.responseForbidsTransferEncoding;
+const responseSwitchesProtocol = framing.responseSwitchesProtocol;
 const eqIgnoreCase = ascii.eqIgnoreCase;
 const trimOws = ascii.trimOws;
 
@@ -252,6 +253,15 @@ pub const Writer = struct {
         self.out.clearRetainingCapacity();
     }
 
+    /// Whether the message in flight has been fully written, so the peer may answer it with a protocol switch.
+    pub fn messageComplete(self: *const Writer) bool {
+        return switch (self.state) {
+            .idle, .body_none => true,
+            .body_length => self.body_remaining == 0,
+            .body_chunked => false,
+        };
+    }
+
     fn w(self: *Writer, s: []const u8) WriteError!void {
         try self.out.appendSlice(self.gpa, s);
     }
@@ -281,7 +291,14 @@ pub const Writer = struct {
     pub fn sendResponse(self: *Writer, version: []const u8, status: u16, reason: []const u8, hdrs: []const Header, request_method: []const u8) WriteError!void {
         if (self.state != .idle) return error.MessageNotEnded;
         if (responseForbidsTransferEncoding(request_method, status) and hasHeader(hdrs, "transfer-encoding")) return error.InvalidField;
-        try self.writeStatusLine(try normalizeVersion(version), status, reason, hdrs);
+        // A response that switches protocols has no body to frame (RFC 9110 8.6, 9.3.6).
+        if (responseSwitchesProtocol(request_method, status) and hasHeader(hdrs, "content-length")) {
+            return error.InvalidField;
+        }
+        const ver = try normalizeVersion(version);
+        // HTTP/1.0 has no 101 (RFC 9110 7.8).
+        if (status == 101 and std.mem.eql(u8, ver, "1.0")) return error.InvalidField;
+        try self.writeStatusLine(ver, status, reason, hdrs);
         if (responseIsBodyless(request_method, status)) {
             self.state = .body_none;
             self.body_remaining = 0;
@@ -533,6 +550,34 @@ test "responses forbidden to carry Transfer-Encoding reject it before output" {
         try t.expectError(error.InvalidField, wr.sendResponse("1.1", case[0], case[1], &hdrs, case[2]));
         try t.expectEqualStrings("", wr.pending());
     }
+}
+
+test "a response that switches protocols rejects Content-Length before output" {
+    var wr = Writer.init(t.allocator);
+    defer wr.deinit();
+    const hdrs = [_]Header{.{ .name = "Content-Length", .value = "0" }};
+    try t.expectError(error.InvalidField, wr.sendResponse("1.1", 200, "OK", &hdrs, "CONNECT"));
+    try t.expectError(error.InvalidField, wr.sendResponse("1.1", 101, "Switching Protocols", &hdrs, "GET"));
+    try t.expectError(error.InvalidField, wr.sendResponse("1.0", 101, "Switching Protocols", &.{}, "GET"));
+    try t.expectEqualStrings("", wr.pending());
+    try wr.sendResponse("1.1", 407, "Proxy Authentication Required", &hdrs, "CONNECT");
+}
+
+test "messageComplete tracks whether the message in flight is fully written" {
+    var wr = Writer.init(t.allocator);
+    defer wr.deinit();
+    try t.expect(wr.messageComplete());
+    try wr.sendRequest("POST", "/", "1.1", &.{ .{ .name = "Host", .value = "a" }, .{ .name = "Content-Length", .value = "3" } });
+    try t.expect(!wr.messageComplete());
+    try wr.sendData("abc");
+    try t.expect(wr.messageComplete());
+    try wr.endMessage(&.{});
+    try wr.sendRequest("POST", "/", "1.1", &.{ .{ .name = "Host", .value = "a" }, .{ .name = "Transfer-Encoding", .value = "chunked" } });
+    try t.expect(!wr.messageComplete());
+    try wr.endMessage(&.{});
+    try t.expect(wr.messageComplete());
+    try wr.sendRequest("GET", "/", "1.1", &.{.{ .name = "Host", .value = "a" }});
+    try t.expect(wr.messageComplete());
 }
 
 test "informational response rejects Transfer-Encoding before output" {

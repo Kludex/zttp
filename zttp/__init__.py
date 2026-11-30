@@ -8,6 +8,7 @@ from zttp._zttp import (
     HTTP3,
     NEED_DATA,
     SERVER,
+    SWITCHED_PROTOCOL,
     Connection,
     ConnectionClosed,
     Data,
@@ -27,6 +28,7 @@ from zttp._zttp import (
     RstStream,
     Settings,
     Stream,
+    SwitchedProtocol,
     WindowUpdate,
     parse_datagram_header,
 )
@@ -52,6 +54,7 @@ Event = (
     | WindowUpdate
     | NeedData
     | ConnectionClosed
+    | SwitchedProtocol
 )
 
 __all__ = [
@@ -62,6 +65,7 @@ __all__ = [
     "HTTP2",
     "HTTP3",
     "NEED_DATA",
+    "SWITCHED_PROTOCOL",
     "CloseInfo",
     "Connection",
     "ConnectionClosed",
@@ -96,6 +100,7 @@ __all__ = [
     "SessionTicket",
     "Settings",
     "Stream",
+    "SwitchedProtocol",
     "TlsCredentials",
     "WindowUpdate",
     "parse_datagram_header",

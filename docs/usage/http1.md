@@ -23,6 +23,8 @@ def events_from(conn: zttp.H1Connection, data: bytes):
     event = conn.receive_event(data)
     while event is not zttp.NEED_DATA:
         yield event
+        if event is zttp.SWITCHED_PROTOCOL:
+            return
         event = conn.next_event()
 ```
 
@@ -191,6 +193,8 @@ def events(conn):
         if event is zttp.NEED_DATA:
             return
         yield event
+        if event is zttp.SWITCHED_PROTOCOL:
+            return
         if isinstance(event, zttp.EndOfMessage) or (isinstance(event, zttp.Request) and event.end_stream):
             return
 ```
@@ -361,6 +365,157 @@ conn.send_response(200, [(b"X-Evil", b"a\r\nInjected: yes")])
     Misusing the send API raises `LocalProtocolError`: *you* did something wrong.
     Malformed bytes from the peer raise `RemoteProtocolError`. See
     [Errors](errors.md).
+
+## Switching protocols
+
+Two responses take the connection away from HTTP/1.1: a `2xx` to a `CONNECT`
+request, which turns it into a tunnel, and `101 Switching Protocols`, which hands it
+to the protocol the request asked for, such as WebSocket. After either one, the
+bytes on the connection belong to the new protocol.
+
+### A `CONNECT` tunnel (client)
+
+```python
+import zttp
+
+conn = zttp.Connection(zttp.CLIENT)
+conn.send_request(b"CONNECT", b"example.com:443", b"1.1", [(b"Host", b"example.com:443")])
+conn.data_to_send()
+conn.receive_data(b"HTTP/1.1 200 Connection established\r\n\r\nTUNNEL-BYTES")
+
+print(conn.next_event().status_code)
+print(conn.next_event())
+print(conn.next_event() is zttp.SWITCHED_PROTOCOL)
+print(conn.trailing_data())
+#> 200
+#> EndOfMessage(trailers=[])
+#> True
+#> b'TUNNEL-BYTES'
+```
+
+After the `Response` and its `EndOfMessage`, `next_event()` returns
+`zttp.SWITCHED_PROTOCOL`, every time. `trailing_data()` hands back the bytes that
+arrived after the head, here the start of the TLS handshake to `example.com`. Pass
+them to the new protocol and read the rest from the transport yourself.
+
+A `2xx` to `CONNECT` has no body, so its `Content-Length` and `Transfer-Encoding`
+are ignored (RFC 9110 9.3.6). Any other status, such as `407 Proxy Authentication
+Required`, is an ordinary response, and the connection stays HTTP/1.1.
+
+!!! note "Not related to HTTP trailers"
+    `trailing_data()` returns raw bytes of the new protocol. Trailer fields of a
+    chunked message arrive on `EndOfMessage.trailers`.
+
+### A `101` upgrade (client)
+
+```python
+import zttp
+
+conn = zttp.Connection(zttp.CLIENT)
+conn.send_request(
+    b"GET",
+    b"/chat",
+    b"1.1",
+    [(b"Host", b"example.com"), (b"Connection", b"Upgrade"), (b"Upgrade", b"websocket, h2c")],
+)
+conn.data_to_send()
+conn.receive_data(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n\x81\x05hello")
+
+response = conn.next_event()
+print(response.headers.get(b"upgrade"))
+print(conn.next_event())
+print(conn.next_event() is zttp.SWITCHED_PROTOCOL)
+print(conn.trailing_data())
+#> b'websocket'
+#> EndOfMessage(trailers=[])
+#> True
+#> b'\x81\x05hello'
+```
+
+The `Upgrade` header of the `101` says which offered protocol the server picked.
+
+### A `101` upgrade (server)
+
+```python
+import zttp
+
+conn = zttp.Connection(zttp.SERVER)
+conn.receive_data(
+    b"GET /chat HTTP/1.1\r\nHost: example.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
+    b"\x81\x05hello"
+)
+conn.next_event()
+
+print(conn.upgrade())
+conn.send_response(101, [(b"Upgrade", b"websocket"), (b"Connection", b"Upgrade")])
+print(conn.data_to_send())
+print(conn.next_event() is zttp.SWITCHED_PROTOCOL)
+print(conn.trailing_data())
+#> b'websocket'
+#> b'HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n'
+#> True
+#> b'\x81\x05hello'
+```
+
+On the server, the connection switches when you send the `101`, or a `2xx` to a
+`CONNECT`. Write `data_to_send()` to the transport before anything from the new
+protocol. Bytes the client sent early are still waiting in `trailing_data()`.
+
+Answer the request before you call `start_next_cycle()`: once the next cycle has
+started, the connection can no longer switch.
+
+### Letting another library answer (server)
+
+A WebSocket library usually sends the `101` itself, after your application accepts
+the connection. Then zttp doesn't switch: once the upgrade request is complete, take
+the bytes that followed it and give the connection to that library.
+
+```python
+import zttp
+
+conn = zttp.Connection(zttp.SERVER)
+conn.receive_data(
+    b"GET /chat HTTP/1.1\r\nHost: example.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
+    b"\x81\x05hello"
+)
+request = conn.next_event()
+
+print(conn.upgrade())
+print(conn.trailing_data())
+#> b'websocket'
+#> b'\x81\x05hello'
+```
+
+`trailing_data()` works this way on a server once a complete `Upgrade` or `CONNECT`
+request has been read, and it is the only unanswered request. It changes nothing:
+write any pending `data_to_send()`, stop using the connection, and pass the request
+and these bytes to the library.
+
+### What zttp enforces
+
+| Rule | Why |
+| --- | --- |
+| A switch needs a complete request that hasn't been answered yet, with no earlier request still unanswered. A `101` must also carry `Connection: upgrade` and an `Upgrade` header naming only protocols the request offered. The client raises `RemoteProtocolError` otherwise, and the server refuses to send it. A server also refuses to send a `101` before `100 Continue` when the request expects one. | A `101` nobody asked for, one that picks a protocol the client can't speak, or one that arrives mid-body would make the peers disagree about what the bytes mean. |
+| An `Upgrade` offer in an HTTP/1.0 request is ignored, so `upgrade()` returns `None`. | RFC 9110 7.8 requires it: HTTP/1.0 has no `101`. |
+| A `CONNECT` or upgrade request can't be pipelined with other requests, and a client sends one only at the start of a cycle. A server can't start the next cycle while a `CONNECT` is unanswered. | Whatever follows a switch belongs to the new protocol, so a pipelined request would be sent into the tunnel, and tunnel bytes would be parsed as the next request. |
+| A server can't switch before it has read the whole request. | Unread body bytes would be handed to the new protocol. |
+| A server won't send `Content-Length` or `Transfer-Encoding` on a `101` or a `2xx` to `CONNECT`. | Neither response has a body (RFC 9110 8.6, 9.3.6). |
+| After the switch, `receive_data()`, `start_next_cycle()` and every `send_*` method raise `LocalProtocolError`. | Bytes fed to zttp would be buffered behind a parser that no longer reads them, and HTTP/1.1 output would corrupt the new protocol. |
+
+!!! warning "Stop your read loop at `SWITCHED_PROTOCOL`"
+    `next_event()` returns `SWITCHED_PROTOCOL` on every call after the switch, so a
+    loop that only waits for `NEED_DATA` never ends.
+
+!!! warning "Call `trailing_data()` before you read from the transport"
+    Bytes that arrived in the same read as the head are already inside zttp. If
+    you skip `trailing_data()`, the new protocol loses its first bytes.
+
+!!! info "The peer closing is the transport's to report"
+    `trailing_data()` carries bytes, not EOF. A read loop that only reads after
+    `NEED_DATA` never passes EOF to zttp before the switch, because the switching
+    head is followed by `EndOfMessage` and `SWITCHED_PROTOCOL` without another read.
+    If your transport reports a close separately, as asyncio's `eof_received()`
+    does, pass that close to the new protocol yourself.
 
 ## Where to go next
 

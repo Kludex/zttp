@@ -38,7 +38,7 @@ fn drive(input: []const u8) void {
             for (0..input.len + 4) |_| {
                 const ev = r.nextEvent() catch continue :outer;
                 switch (ev) {
-                    .need_data, .connection_closed => break,
+                    .need_data, .connection_closed, .switched_protocol => break,
                     .end_of_message => {
                         r.reset() catch continue :outer;
                         break;

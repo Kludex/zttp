@@ -221,8 +221,13 @@ class NeedData:
 class ConnectionClosed:
     """The type of the [`CONNECTION_CLOSED`][zttp.CONNECTION_CLOSED] sentinel."""
 
+@final
+class SwitchedProtocol:
+    """The type of the [`SWITCHED_PROTOCOL`][zttp.SWITCHED_PROTOCOL] sentinel."""
+
 NEED_DATA: Final[NeedData]
 CONNECTION_CLOSED: Final[ConnectionClosed]
+SWITCHED_PROTOCOL: Final[SwitchedProtocol]
 
 H1Event = Request | Response | Data | EndOfMessage | NeedData | ConnectionClosed
 H2Event = Request | Response | Data | EndOfMessage | RstStream | GoAway | Settings | Ping | WindowUpdate | NeedData
@@ -240,6 +245,7 @@ Event = (
     | WindowUpdate
     | NeedData
     | ConnectionClosed
+    | SwitchedProtocol
 )
 
 class ProtocolError(Exception):
@@ -372,6 +378,13 @@ class H1Connection(Connection):
 
     def upgrade(self) -> bytes | None:
         """The request's `Upgrade` token if it asked to upgrade (`Connection: upgrade`), else `None`."""
+
+    def trailing_data(self) -> bytes:
+        """Return the bytes received but not parsed, for the protocol that takes the connection over.
+
+        Available after a switch, and on a server holding a complete `Upgrade` or `CONNECT` request,
+        for a library that answers the handshake itself.
+        """
 
 @final
 class H2Connection(Connection):

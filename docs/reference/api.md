@@ -108,16 +108,19 @@ Returned by an [`H3Connection`](#zttp.H3Connection)'s introspection methods.
 ### Sentinels
 
 `next_event()` returns one of these instead of an event when there is nothing to
-report. Both are singletons - compare with `is`, not `==`.
+report. They are singletons - compare with `is`, not `==`.
 
 | Value | Meaning |
 | --- | --- |
 | `zttp.NEED_DATA` | No complete event yet; feed more bytes. |
 | `zttp.CONNECTION_CLOSED` | The peer closed the connection. |
+| `zttp.SWITCHED_PROTOCOL` | The HTTP/1.1 connection switched protocols; take the rest with `trailing_data()`. |
 
 ::: zttp.NeedData
 
 ::: zttp.ConnectionClosed
+
+::: zttp.SwitchedProtocol
 
 ### The event union
 

@@ -403,7 +403,7 @@ def test_response_rejects_an_out_of_range_status(status: bytes) -> None:
 
 @pytest.mark.parametrize(
     ("method", "status", "reason"),
-    [(b"GET", 204, b"No Content"), (b"CONNECT", 200, b"OK")],
+    [(b"GET", 204, b"No Content")],
 )
 def test_response_rejects_forbidden_transfer_encoding(method: bytes, status: int, reason: bytes) -> None:
     conn = zttp.Connection(zttp.CLIENT)

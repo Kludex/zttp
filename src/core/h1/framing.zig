@@ -63,7 +63,7 @@ fn parseContentLength(value: []const u8) ParseError!u64 {
 pub fn responseIsBodyless(method: []const u8, status: u16) bool {
     if (status / 100 == 1 or status == 204 or status == 304) return true;
     if (eqIgnoreCase(method, "HEAD")) return true;
-    if (eqIgnoreCase(method, "CONNECT") and status >= 200 and status < 300) return true;
+    if (std.mem.eql(u8, method, "CONNECT") and status >= 200 and status < 300) return true;
     return false;
 }
 
@@ -72,7 +72,14 @@ pub fn responseIsBodyless(method: []const u8, status: u16) bool {
 /// for the corresponding body (RFC 9110 8.6, 15.4.5).
 pub fn responseForbidsTransferEncoding(method: []const u8, status: u16) bool {
     if (status / 100 == 1 or status == 204) return true;
-    return eqIgnoreCase(method, "CONNECT") and status >= 200 and status < 300;
+    return std.mem.eql(u8, method, "CONNECT") and status >= 200 and status < 300;
+}
+
+/// Whether this response switches the connection away from HTTP/1.1: a 101 Switching Protocols, or a 2xx to
+/// CONNECT, which turns the connection into a tunnel (RFC 9110 7.8, 9.3.6).
+pub fn responseSwitchesProtocol(method: []const u8, status: u16) bool {
+    // Method names are case-sensitive (RFC 9110 9.1): `connect` is not CONNECT.
+    return status == 101 or (std.mem.eql(u8, method, "CONNECT") and status / 100 == 2);
 }
 
 pub const FramingOptions = struct {
@@ -155,6 +162,8 @@ test "responseIsBodyless rule" {
     try std.testing.expect(responseIsBodyless("GET", 100));
     try std.testing.expect(responseIsBodyless("CONNECT", 200));
     try std.testing.expect(!responseIsBodyless("CONNECT", 404));
+    try std.testing.expect(!responseIsBodyless("connect", 200));
+    try std.testing.expect(!responseSwitchesProtocol("connect", 200));
     try std.testing.expect(!responseIsBodyless("GET", 200));
     try std.testing.expect(!responseIsBodyless("POST", 201));
 }
