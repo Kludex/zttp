@@ -454,12 +454,44 @@ def test_server_refuses_content_length_on_a_101() -> None:
 
 def test_server_refuses_to_switch_after_start_next_cycle() -> None:
     conn = zttp.Connection(zttp.SERVER)
-    conn.receive_data(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+    conn.receive_data(b"GET /chat HTTP/1.1\r\nHost: example.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
     assert isinstance(conn.next_event(), zttp.Request)
     conn.start_next_cycle()
     with pytest.raises(zttp.LocalProtocolError, match="after start_next_cycle"):
-        conn.send_response(200)
+        conn.send_response(101, [(b"upgrade", b"websocket"), (b"connection", b"upgrade")])
     assert conn.data_to_send() == b""
+
+
+def test_server_does_not_read_past_an_unanswered_connect() -> None:
+    conn = zttp.Connection(zttp.SERVER)
+    conn.receive_data(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\nGET / HTTP/1.1\r\n\r\n")
+    assert isinstance(conn.next_event(), zttp.Request)
+    with pytest.raises(zttp.LocalProtocolError, match="answer the CONNECT"):
+        conn.start_next_cycle()
+    conn.send_response(200)
+    assert conn.trailing_data() == b"GET / HTTP/1.1\r\n\r\n"
+
+
+def test_client_starts_the_next_cycle_before_sending_a_connect() -> None:
+    conn = _client_sent(b"GET", b"/", [(b"host", b"example.com")])
+    conn.end_message()
+    conn.receive_data(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+    assert isinstance(conn.next_event(), zttp.Response)
+    with pytest.raises(zttp.LocalProtocolError, match="start_next_cycle"):
+        conn.send_request(b"CONNECT", b"example.com:443", b"HTTP/1.1", CONNECT_HEADERS)
+
+
+def test_server_send_response_100_unlocks_a_101() -> None:
+    conn = zttp.Connection(zttp.SERVER)
+    conn.receive_data(
+        b"POST /chat HTTP/1.1\r\nHost: example.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"
+        b"Expect: 100-continue\r\nContent-Length: 0\r\n\r\n"
+    )
+    assert isinstance(conn.next_event(), zttp.Request)
+    conn.send_response(100)
+    conn.end_message()
+    conn.send_response(101, [(b"upgrade", b"websocket"), (b"connection", b"upgrade")])
+    assert conn.next_event() is zttp.SWITCHED_PROTOCOL
 
 
 def test_server_does_not_close_a_tunnel_it_opens_for_an_http_1_0_connect() -> None:

@@ -3001,6 +3001,13 @@ fn send_request(self_obj: ?*c.PyObject, args: ?*c.PyObject) callconv(.c) py.Obje
                     "a CONNECT or Upgrade request cannot be pipelined with other requests",
                 );
             }
+            // start_next_cycle() resets the method and offer the response is matched against.
+            if (may_switch and !e.reader.atMessageStart()) {
+                return py.raise(
+                    exceptions.LocalProtocolError,
+                    "call start_next_cycle() before sending a CONNECT or Upgrade request",
+                );
+            }
             const offered: py.Object = if (offers_upgrade) combinedUpgrade(hdrs.headers) orelse return null else null;
             w.sendRequest(mb, tb, vb, hdrs.headers) catch |err| {
                 py.xdecref(offered);
@@ -3111,6 +3118,7 @@ fn send_response(self_obj: ?*c.PyObject, args: ?*c.PyObject) callconv(.c) py.Obj
     w.sendResponse("1.1", @intCast(status), rb, header_slice, e.message.framingMethod()) catch |err| return raiseWrite(err);
     if (core.h1.connection.connectionHasClose(header_slice)) e.message.should_close = true;
     if (status >= 200 or status == 101) e.message.unanswered -|= 1;
+    if (status == 100) e.message.continue_sent = true;
     if (switches) {
         e.reader.switchProtocol() catch unreachable; // messageDone() was checked above
         e.message.should_close = false;
@@ -3326,6 +3334,10 @@ fn next_message(self_obj: ?*c.PyObject, _: ?*c.PyObject) callconv(.c) py.Object 
     const self: *ConnectionObject = @ptrCast(self_obj.?);
     const e = h1(self) orelse return null;
     if (e.reader.switched()) return py.raise(exceptions.LocalProtocolError, switched_message);
+    // Bytes after an unanswered CONNECT are the tunnel's once it is accepted, so they must not be parsed as HTTP.
+    if (e.reader.role == .server and e.message.unanswered > 0 and std.mem.eql(u8, e.message.framingMethod(), "CONNECT")) {
+        return py.raise(exceptions.LocalProtocolError, "answer the CONNECT request before starting the next cycle");
+    }
     e.reader.reset() catch return py.raise(
         exceptions.LocalProtocolError,
         "cannot start the next cycle before the current message is complete",
