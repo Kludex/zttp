@@ -1864,6 +1864,14 @@ pub fn makeStream(conn_obj: ?*c.PyObject, stream_id: u64) py.Object {
     return obj;
 }
 
+/// Point a handle from `makeStream` at the stream its request opened. Callers create the handle before sending,
+/// so an allocation failure can never leave a request on the wire without one.
+fn setStreamId(handle: py.Object, stream_id: u64) py.Object {
+    const self: *StreamObject = @ptrCast(handle.?);
+    self.stream_id = stream_id;
+    return handle;
+}
+
 fn stream_dealloc(self_obj: ?*c.PyObject) callconv(.c) void {
     const self: *StreamObject = @ptrCast(self_obj.?);
     py.xdecref(self.conn);
@@ -2982,8 +2990,12 @@ fn send_request(self_obj: ?*c.PyObject, args: ?*c.PyObject) callconv(.c) py.Obje
             // HTTP/2: the version arg is ignored (always "2"); :authority is
             // derived from a host header and :scheme defaults to https. The
             // client originates the stream, so the handle is returned here.
-            const id = e.sendRequestId(mb, tb, &hdrs) orelse return null;
-            return makeStream(self_obj, id);
+            const handle = makeStream(self_obj, 0) orelse return null;
+            const id = e.sendRequestId(mb, tb, &hdrs) orelse {
+                py.decref(handle);
+                return null;
+            };
+            return setStreamId(handle, id);
         },
         .h1 => |*e| {
             const w = e.ensureWriter() orelse return null;
@@ -3020,8 +3032,12 @@ fn send_request(self_obj: ?*c.PyObject, args: ?*c.PyObject) callconv(.c) py.Obje
             return py.none();
         },
         .h3 => |*e| {
-            const id = e.sendRequest(mb, tb, &hdrs) orelse return null;
-            return makeStream(self_obj, id);
+            const handle = makeStream(self_obj, 0) orelse return null;
+            const id = e.sendRequest(mb, tb, &hdrs) orelse {
+                py.decref(handle);
+                return null;
+            };
+            return setStreamId(handle, id);
         },
     }
 }
@@ -3048,8 +3064,12 @@ fn initiate_upgrade_connection(self_obj: ?*c.PyObject, args: ?*c.PyObject, kwds:
     var hdrs = BorrowedHeaders{};
     defer hdrs.deinit();
     if (!hdrs.borrow(hdrs_seq)) return null;
-    if (!e.initiateUpgrade(mb, tb, &hdrs, settings_header)) return null;
-    return makeStream(self_obj, 1);
+    const handle = makeStream(self_obj, 1) orelse return null;
+    if (!e.initiateUpgrade(mb, tb, &hdrs, settings_header)) {
+        py.decref(handle);
+        return null;
+    }
+    return handle;
 }
 
 fn send_response(self_obj: ?*c.PyObject, args: ?*c.PyObject) callconv(.c) py.Object {
