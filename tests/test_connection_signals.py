@@ -145,6 +145,14 @@ def test_should_close_for_locally_sent_1_0_request() -> None:
     assert conn.should_close() is True
 
 
+def test_should_close_for_locally_sent_1_0_request_with_the_http_prefix() -> None:
+    conn = zttp.Connection(zttp.CLIENT)
+    conn.send_request(b"GET", b"/", b"HTTP/1.0", [(b"Host", b"x")])
+    conn.end_message()
+    assert conn.data_to_send().startswith(b"GET / HTTP/1.0\r\n")
+    assert conn.should_close() is True
+
+
 def test_locally_sent_1_0_request_with_keep_alive_stays_open() -> None:
     conn = zttp.Connection(zttp.CLIENT)
     conn.send_request(b"GET", b"/", b"1.0", [(b"Host", b"x"), (b"Connection", b"keep-alive")])

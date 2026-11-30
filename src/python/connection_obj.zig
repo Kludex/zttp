@@ -2989,7 +2989,9 @@ fn send_request(self_obj: ?*c.PyObject, args: ?*c.PyObject) callconv(.c) py.Obje
             const w = e.ensureWriter() orelse return null;
             // A switch ends HTTP/1.1 at its response, so a request that may cause one is never pipelined.
             // A server ignores an Upgrade offer in an HTTP/1.0 request (RFC 9110 7.8).
-            const http_1_0 = std.mem.eql(u8, vb, "1.0") or std.mem.eql(u8, vb, "HTTP/1.0");
+            // The writer accepts `1.1` and `HTTP/1.1`; the connection signals compare the bare number.
+            const bare_version = if (std.mem.startsWith(u8, vb, "HTTP/")) vb["HTTP/".len..] else vb;
+            const http_1_0 = std.mem.eql(u8, bare_version, "1.0");
             const offers_upgrade = !http_1_0 and core.h1.connection.upgrade(hdrs.headers) != null;
             const may_switch = std.mem.eql(u8, mb, "CONNECT") or offers_upgrade;
             const in_flight_may_switch = std.mem.eql(u8, e.message.framingMethod(), "CONNECT") or e.message.offered_upgrade != null;
@@ -3016,7 +3018,7 @@ fn send_request(self_obj: ?*c.PyObject, args: ?*c.PyObject) callconv(.c) py.Obje
             py.xdecref(e.message.offered_upgrade);
             e.message.offered_upgrade = offered;
             e.reader.setRequestMethod(mb);
-            if (core.h1.connection.shouldClose(vb, hdrs.headers)) e.message.should_close = true;
+            if (core.h1.connection.shouldClose(bare_version, hdrs.headers)) e.message.should_close = true;
             return py.none();
         },
         .h3 => |*e| {
