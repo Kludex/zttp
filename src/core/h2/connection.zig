@@ -1110,8 +1110,9 @@ pub const Connection = struct {
         var it = self.streams.iterator();
         while (it.next()) |e| {
             const s = e.value_ptr;
-            const flushable = s.send_pending.items.len != 0 or s.send_end_pending;
-            if (!flushable and !s.isFullyClosed()) continue;
+            const has_credit = @min(s.send_window, self.conn_send_window) > 0;
+            const can_progress = if (s.send_pending.items.len != 0) has_credit else s.send_end_pending;
+            if (!can_progress and !s.isFullyClosed()) continue;
             self.evict_scratch.ensureUnusedCapacity(self.gpa, 1) catch return error.OutOfMemory;
             try self.flushStreamPtr(writer, s);
             if (s.isFullyClosed()) self.evict_scratch.appendAssumeCapacity(e.key_ptr.*);
@@ -2726,6 +2727,10 @@ test "flushSendable leaves queued data untouched when reserving an eviction slot
 
     failing.fail_index = std.math.maxInt(usize);
     try conn.sendStreamData(&writer, id, "hello", true);
+    failing.fail_index = failing.alloc_index;
+    try conn.flushSendable(&writer); // queued, but without credit nothing can be sent, so nothing is reserved
+
+    failing.fail_index = std.math.maxInt(usize);
     try client.sendWindowUpdate(id, 5);
     try conn.feed(client.pending());
     while (try conn.nextEvent() != .need_data) {}
