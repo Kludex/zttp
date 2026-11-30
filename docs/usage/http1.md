@@ -487,8 +487,9 @@ print(conn.trailing_data())
 ```
 
 `trailing_data()` works this way on a server once a complete `Upgrade` or `CONNECT`
-request has been read. It changes nothing: stop using the connection and pass the
-request and these bytes to the library.
+request has been read, and it is the only unanswered request. It changes nothing:
+write any pending `data_to_send()`, stop using the connection, and pass the request
+and these bytes to the library.
 
 ### What zttp enforces
 

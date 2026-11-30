@@ -270,7 +270,7 @@ pub const Reader = struct {
     }
 
     /// The bytes received but not yet parsed: after a switch, the new protocol's. The slice borrows the input
-    /// buffer and is valid until the next `feed`.
+    /// buffer and is valid until the next `feed` or `nextEvent`.
     pub fn trailingData(self: *const Reader) []const u8 {
         return self.buf.items[self.consumed..];
     }

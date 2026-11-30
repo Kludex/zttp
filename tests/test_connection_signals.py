@@ -764,6 +764,28 @@ def test_server_has_no_trailing_data_before_the_upgrade_request_is_complete() ->
         conn.trailing_data()
 
 
+def test_server_cannot_hand_off_an_upgrade_request_it_already_answered() -> None:
+    conn = zttp.Connection(zttp.SERVER)
+    conn.receive_data(b"GET /chat HTTP/1.1\r\nHost: example.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+    assert isinstance(conn.next_event(), zttp.Request)
+    conn.send_response(426, [(b"content-length", b"0")])
+    with pytest.raises(zttp.LocalProtocolError, match="needs a switched connection"):
+        conn.trailing_data()
+
+
+def test_server_cannot_hand_off_while_an_earlier_request_is_unanswered() -> None:
+    conn = zttp.Connection(zttp.SERVER)
+    conn.receive_data(
+        b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"
+        b"GET /chat HTTP/1.1\r\nHost: example.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
+    )
+    assert isinstance(conn.next_event(), zttp.Request)
+    conn.start_next_cycle()
+    assert isinstance(conn.next_event(), zttp.Request)
+    with pytest.raises(zttp.LocalProtocolError, match="needs a switched connection"):
+        conn.trailing_data()
+
+
 def test_expect_continue_present() -> None:
     conn = zttp.Connection(zttp.SERVER)
     conn.receive_data(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\nExpect: 100-continue\r\n\r\n")

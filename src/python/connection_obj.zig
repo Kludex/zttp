@@ -3358,7 +3358,9 @@ fn trailing_data(self_obj: ?*c.PyObject, _: ?*c.PyObject) callconv(.c) py.Object
     const self: *ConnectionObject = @ptrCast(self_obj.?);
     const e = h1(self) orelse return null;
     const switching_request = e.message.upgrade_obj != null or std.mem.eql(u8, e.message.framingMethod(), "CONNECT");
-    const handed_off = e.reader.role == .server and e.reader.messageDone() and switching_request;
+    // The library taking over answers this request, so nothing else may be owed or half written.
+    const unanswered = e.message.unanswered == 1 and (if (e.writer) |w| w.state == .idle else true);
+    const handed_off = e.reader.role == .server and e.reader.messageDone() and switching_request and unanswered;
     if (!e.reader.switched() and !handed_off) {
         return py.raise(
             exceptions.LocalProtocolError,
