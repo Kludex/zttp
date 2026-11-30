@@ -987,6 +987,7 @@ const H3Engine = struct {
     /// stream the H1/H2 data_to_send returns. The queue is cleared on success.
     fn dataToSend(self: *H3Engine) py.Object {
         const q = self.qc orelse return py.newList(0); // nothing built yet
+        if (!self.flushForDrain(q)) return null;
         const flat = q.datagramsToSend();
         const lengths = q.datagramLengths();
         const list = py.newList(@intCast(lengths.len));
@@ -1009,6 +1010,7 @@ const H3Engine = struct {
     /// QUIC datagram so integrators can route migration/path-validation traffic.
     fn dataToSendWithAddresses(self: *H3Engine) py.Object {
         const q = self.qc orelse return py.newList(0);
+        if (!self.flushForDrain(q)) return null;
         const result_type = resultType(&outbound_datagram_type, "OutboundDatagram") orelse return null;
         if (!ensureOutboundNames()) return null;
         const flat = q.datagramsToSend();
@@ -1322,11 +1324,27 @@ const H3Engine = struct {
         // AmplificationLimited is not an error: it means the unvalidated peer's 3x
         // budget is spent, so the bytes stay queued and surface on a later flush once
         // a Handshake packet validates the address. Treat it as a deferred no-send.
+        // OutOfMemory also leaves the bytes queued: raising it here would make the
+        // caller retry an operation that already happened, so data_to_send() flushes
+        // again and reports it instead.
         self.qc.?.flushSend(self.now) catch |e| switch (e) {
-            error.AmplificationLimited => {},
+            error.AmplificationLimited, error.OutOfMemory => {},
             else => return exceptions.raiseQuic(e),
         };
         return py.none();
+    }
+
+    /// Packetise anything still queued before data_to_send() collects datagrams. A failure here loses nothing:
+    /// the bytes stay queued for the next call.
+    fn flushForDrain(self: *H3Engine, q: *QuicConnection) bool {
+        q.flushSend(self.now) catch |e| switch (e) {
+            error.AmplificationLimited => {},
+            else => {
+                _ = exceptions.raiseQuic(e);
+                return false;
+            },
+        };
+        return true;
     }
 
     fn nextTimeout(self: *H3Engine) py.Object {

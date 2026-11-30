@@ -1406,6 +1406,8 @@ pub const Connection = struct {
         }
         try self.installSendContentLength(id, content_length);
         errdefer self.clearSendBodyAccounting(id);
+        // Reserved before the HEADERS are queued, so recording the state afterwards cannot fail.
+        self.send_state.ensureUnusedCapacity(self.gpa, 1) catch return error.OutOfMemory;
         try self.streamSend(id, frame.items, false);
         try self.setSendState(id, .headers_sent);
     }
@@ -1511,6 +1513,9 @@ pub const Connection = struct {
         try self.installSendContentLength(id, content_length);
         errdefer self.clearSendBodyAccounting(id);
         if (end_stream) try self.checkSendContentComplete(id);
+        // Reserved before the HEADERS are queued, so recording the state afterwards cannot fail and a retry
+        // cannot queue a second HEADERS on the same stream.
+        self.send_state.ensureUnusedCapacity(self.gpa, 1) catch return error.OutOfMemory;
         try self.streamSend(id, frame.items, end_stream);
         try self.setSendState(id, if (end_stream) .fin_sent else .headers_sent);
         self.next_request_stream_id = std.math.add(u64, id, 4) catch return error.H3Error;
