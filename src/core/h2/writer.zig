@@ -59,6 +59,8 @@ pub const Writer = struct {
     /// Emit the connection preface: the 24-byte magic (client only) followed by a
     /// SETTINGS frame carrying `params` (id, value) pairs.
     pub fn sendPreface(self: *Writer, params: []const [2]u32) WriteError!void {
+        const start = self.out.items.len;
+        errdefer self.out.shrinkRetainingCapacity(start);
         if (self.role == .client) self.out.appendSlice(self.gpa, constants.CLIENT_PREFACE) catch return error.OutOfMemory;
         try self.sendSettings(params);
     }
@@ -208,6 +210,8 @@ pub const Writer = struct {
 
     pub fn sendData(self: *Writer, stream_id: u32, data: []const u8, end_stream: bool) WriteError!void {
         const max = self.splitSize();
+        const start = self.out.items.len;
+        errdefer self.out.shrinkRetainingCapacity(start);
         if (data.len == 0) {
             if (end_stream) try self.writeFrame(.data, Flags.end_stream, stream_id, &.{});
             return;
@@ -355,6 +359,93 @@ test "sendData splits at the peer max frame size" {
     const f2 = try frame_mod.parse(rest, 16384);
     try testing.expectEqual(@as(u24, 3), f2.header.length);
     try testing.expect(Flags.has(f2.header.flags, Flags.end_stream));
+}
+
+test "sendPreface queues nothing when the SETTINGS are rejected" {
+    var w = Writer.init(testing.allocator, .client);
+    defer w.deinit();
+    try testing.expectError(error.LocalProtocol, w.sendPreface(&.{.{ 0x1_0000, 0 }}));
+    try testing.expectEqual(@as(usize, 0), w.pending().len);
+    try w.sendPreface(&.{});
+    try testing.expectEqualStrings(constants.CLIENT_PREFACE, w.pending()[0..constants.CLIENT_PREFACE.len]);
+    try testing.expectEqual(constants.CLIENT_PREFACE.len + constants.FRAME_HEADER_LEN, w.pending().len);
+}
+
+test "sendPreface can be retried after each allocation failure" {
+    const Connection = @import("connection.zig").Connection;
+    const Event = @import("../events.zig").H2Event;
+    // Enough SETTINGS to outgrow the capacity the magic reserved, so SETTINGS has to allocate.
+    var params: [64][2]u32 = undefined;
+    for (&params, 0..) |*p, i| p.* = .{ @intCast(0x100 + i), 0 };
+    var failures: usize = 0;
+    for (0..4) |fail_index| {
+        var failing = testing.FailingAllocator.init(testing.allocator, .{});
+        var w = Writer.init(failing.allocator(), .client);
+        defer w.deinit();
+        failing.fail_index = fail_index;
+        failing.resize_fail_index = 0;
+        w.sendPreface(&params) catch |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            try testing.expectEqual(@as(usize, 0), w.pending().len);
+            failing.fail_index = std.math.maxInt(usize);
+            failing.resize_fail_index = std.math.maxInt(usize);
+            try w.sendPreface(&params);
+            failures += 1;
+        };
+
+        var c = Connection.init(testing.allocator, .server);
+        defer c.deinit();
+        try c.feed(w.pending());
+        try testing.expectEqual(std.meta.Tag(Event).settings, std.meta.activeTag(try c.nextEvent()));
+        try testing.expectEqual(Event.need_data, try c.nextEvent());
+        if (!failing.has_induced_failure) break;
+    }
+    try testing.expect(failures >= 2);
+}
+
+test "sendData can be retried after each allocation failure" {
+    const Connection = @import("connection.zig").Connection;
+    const body = "x" ** (3 * 16384 + 1);
+    var failures: usize = 0;
+    for (0..8) |fail_index| {
+        var failing = testing.FailingAllocator.init(testing.allocator, .{});
+        var w = Writer.init(failing.allocator(), .client);
+        defer w.deinit();
+        try w.sendPreface(&.{});
+        const id = try w.sendRequest("POST", "/", "https", "example.org", &.{}, false);
+        const before = try testing.allocator.dupe(u8, w.pending());
+        defer testing.allocator.free(before);
+        failing.fail_index = failing.alloc_index + fail_index;
+        failing.resize_fail_index = failing.resize_index;
+        w.sendData(id, body, true) catch |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            try testing.expectEqualSlices(u8, before, w.pending());
+            failing.fail_index = std.math.maxInt(usize);
+            failing.resize_fail_index = std.math.maxInt(usize);
+            try w.sendData(id, body, true);
+            failures += 1;
+        };
+
+        var c = Connection.init(testing.allocator, .server);
+        defer c.deinit();
+        try c.feed(w.pending());
+        var received: std.ArrayList(u8) = .empty;
+        defer received.deinit(testing.allocator);
+        var endings: usize = 0;
+        while (true) {
+            switch (try c.nextEvent()) {
+                .need_data => break,
+                .data => |d| try received.appendSlice(testing.allocator, d.data),
+                .end_of_message => endings += 1,
+                .rst_stream, .goaway => return error.TestUnexpectedResult,
+                else => {},
+            }
+        }
+        try testing.expectEqualStrings(body, received.items);
+        try testing.expectEqual(@as(usize, 1), endings);
+        if (!failing.has_induced_failure) break;
+    }
+    try testing.expect(failures >= 2);
 }
 
 test "a written request round-trips through a Connection" {
