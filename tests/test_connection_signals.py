@@ -676,7 +676,7 @@ def test_client_rejects_an_http_1_0_101() -> None:
     conn.send_request(b"GET", b"/chat", b"HTTP/1.1", UPGRADE_HEADERS)
     conn.data_to_send()
     conn.receive_data(b"HTTP/1.0 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
-    with pytest.raises(zttp.RemoteProtocolError, match="offering its protocol"):
+    with pytest.raises(zttp.RemoteProtocolError):
         conn.next_event()
 
 

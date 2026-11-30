@@ -452,6 +452,8 @@ pub const Reader = struct {
         }
 
         const st = status_line.?;
+        // HTTP/1.0 has no 101 (RFC 9110 7.8).
+        if (st.status_code == 101 and std.mem.eql(u8, st.http_version, "1.0")) return error.ProtocolError;
         if (st.status_code / 100 == 1 and st.status_code != 101) {
             // Informational responses are not the final response to the request:
             // surface the head, then keep reading the final response without
@@ -918,6 +920,14 @@ test "client does not report a switching response as closing" {
     try r.feed("HTTP/1.0 200 Connection established\r\nConnection: close\r\n\r\n");
     _ = try r.nextEvent();
     try t.expect(!r.takeHeadInfo().should_close);
+}
+
+test "client rejects an HTTP/1.0 101" {
+    var r = Reader.init(t.allocator, .client);
+    defer r.deinit();
+    r.setRequestMethod("GET");
+    try r.feed("HTTP/1.0 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n");
+    try t.expectError(error.ProtocolError, r.nextEvent());
 }
 
 test "server switches protocols once the request is complete" {

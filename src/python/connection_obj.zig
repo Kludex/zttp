@@ -2727,9 +2727,7 @@ fn nextEventImpl(self_obj: ?*c.PyObject, eager_headers: bool) py.Object {
                     if (switches) {
                         const complete = if (e.writer) |w| w.messageComplete() else false;
                         const offered = if (e.message.offered_upgrade) |o| py.asBytes(o).? else "";
-                        // HTTP/1.0 has no 101 (RFC 9110 7.8).
-                        const selected = status != 101 or (!std.mem.eql(u8, ev.response.http_version, "1.0") and
-                            core.h1.connection.selectsOfferedUpgrade(offered, ev.response.headers));
+                        const selected = status != 101 or core.h1.connection.selectsOfferedUpgrade(offered, ev.response.headers);
                         if (!complete or !selected) {
                             e.pending.clear();
                             e.reader.poison(error.ProtocolError);
