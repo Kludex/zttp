@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from typing import assert_type
+
 import pytest
 
 import zttp
@@ -25,6 +27,22 @@ def test_event_and_sentinels_public() -> None:
     assert type(zttp.SWITCHED_PROTOCOL) is zttp.SwitchedProtocol
     ev: zttp.Event = zttp.Connection(zttp.SERVER).next_event()
     assert ev is zttp.NEED_DATA
+
+
+def test_per_protocol_event_unions_are_public() -> None:
+    for name in ("H1Event", "H2Event", "H3Event"):
+        assert name in zttp.__all__
+    assert zttp.Event == zttp.H1Event | zttp.H2Event | zttp.H3Event
+
+
+def test_each_connection_types_next_event_with_its_own_events() -> None:
+    assert_type(zttp.Connection(zttp.SERVER).next_event(), zttp.H1Event)
+    assert_type(
+        zttp.Connection(zttp.SERVER).receive_event(b""),
+        zttp.Request | zttp.Response | zttp.Data | zttp.EndOfMessage | zttp.NeedData | zttp.ConnectionClosed,
+    )
+    assert_type(zttp.Connection(zttp.SERVER, zttp.HTTP2).next_event(), zttp.H2Event)
+    assert_type(zttp.Connection(zttp.CLIENT, zttp.HTTP3).next_event(), zttp.H3Event)
 
 
 def test_connection_closed_is_a_singleton() -> None:

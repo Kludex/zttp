@@ -38,6 +38,10 @@ from zttp.error_codes import H2ErrorCode
 from zttp.results import CloseInfo, DatagramHeader, LocalConnectionId, OutboundDatagram, SessionTicket
 from zttp.settings import H2Settings
 
+H1Event = Request | Response | Data | EndOfMessage | NeedData | ConnectionClosed | SwitchedProtocol
+H2Event = Request | Response | Data | EndOfMessage | RstStream | GoAway | Settings | Ping | WindowUpdate | NeedData
+H3Event = Request | Response | Data | EndOfMessage | RstStream | GoAway | Settings | NeedData | ConnectionClosed
+
 Event = (
     Request
     | Response
@@ -71,6 +75,9 @@ __all__ = [
     "EndOfMessage",
     "Event",
     "GoAway",
+    "H1Event",
+    "H2Event",
+    "H3Event",
     "HeaderBlock",
     "H2ErrorCode",
     "H2Settings",
