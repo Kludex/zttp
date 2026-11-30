@@ -403,6 +403,38 @@ A `2xx` to `CONNECT` has no body, so its `Content-Length` and `Transfer-Encoding
 are ignored (RFC 9110 9.3.6). Any other status, such as `407 Proxy Authentication
 Required`, is an ordinary response, and the connection stays HTTP/1.1.
 
+!!! note "Not related to HTTP trailers"
+    `trailing_data()` returns raw bytes of the new protocol. Trailer fields of a
+    chunked message arrive on `EndOfMessage.trailers`.
+
+### A `101` upgrade (client)
+
+```python
+import zttp
+
+conn = zttp.Connection(zttp.CLIENT)
+conn.send_request(
+    b"GET",
+    b"/chat",
+    b"1.1",
+    [(b"Host", b"example.com"), (b"Connection", b"Upgrade"), (b"Upgrade", b"websocket, h2c")],
+)
+conn.data_to_send()
+conn.receive_data(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n\x81\x05hello")
+
+response = conn.next_event()
+print(response.headers.get(b"upgrade"))
+print(conn.next_event())
+print(conn.next_event() is zttp.SWITCHED_PROTOCOL)
+print(conn.trailing_data())
+#> b'websocket'
+#> EndOfMessage(trailers=[])
+#> True
+#> b'\x81\x05hello'
+```
+
+The `Upgrade` header of the `101` says which offered protocol the server picked.
+
 ### A `101` upgrade (server)
 
 ```python
@@ -451,6 +483,13 @@ started, the connection can no longer switch.
 !!! warning "Call `trailing_data()` before you read from the transport"
     Bytes that arrived in the same read as the head are already inside zttp. If
     you skip `trailing_data()`, the new protocol loses its first bytes.
+
+!!! info "The peer closing is the transport's to report"
+    `trailing_data()` carries bytes, not EOF. A read loop that only reads after
+    `NEED_DATA` never passes EOF to zttp before the switch, because the switching
+    head is followed by `EndOfMessage` and `SWITCHED_PROTOCOL` without another read.
+    If your transport reports a close separately, as asyncio's `eof_received()`
+    does, pass that close to the new protocol yourself.
 
 ## Where to go next
 
