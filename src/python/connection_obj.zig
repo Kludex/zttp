@@ -583,6 +583,11 @@ const H2Engine = struct {
             _ = py.raise(exceptions.LocalProtocolError, "conflicting host and :authority headers");
             return null;
         };
+        // Reserved before framing, so registering cannot fail after the HEADERS are queued.
+        self.conn.reserveSendStream() catch {
+            _ = c.PyErr_NoMemory();
+            return null;
+        };
         const id = self.writer.sendRequest(mb, tb, "https", authority, regular, false) catch |e| {
             _ = h2RaiseWrite(e);
             return null;
