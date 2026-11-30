@@ -153,9 +153,12 @@ const H1MessageContext = struct {
     upgrade_obj: py.Object = null,
     /// The `Upgrade` value the request this client sent offered, so a 101 to it may select one of them.
     offered_upgrade: py.Object = null,
-    /// Whether the server already sent the final response to this cycle's request, which can then no longer
-    /// be answered with a protocol switch.
-    responded: bool = false,
+    /// Requests without a final response yet: sent ones on a client, received ones on a server. A switch must
+    /// answer the only one, or it would attach to the wrong request. Survives start_next_cycle.
+    unanswered: u32 = 0,
+    /// Whether the server's current request expects `100 Continue`, and whether it was sent: a 101 must follow it.
+    expect_continue: bool = false,
+    continue_sent: bool = false,
 
     inline fn rememberRequest(self: *H1MessageContext, method: []const u8) void {
         self.active_this_cycle = true;
@@ -173,6 +176,9 @@ const H1MessageContext = struct {
 
     inline fn captureRequest(self: *H1MessageContext, request: events.Request, info: core.h1.reader.HeadInfo) bool {
         self.rememberRequest(request.method);
+        self.unanswered += 1;
+        self.expect_continue = request.expect_continue;
+        self.continue_sent = false;
         self.should_close = info.should_close;
         py.xdecref(self.upgrade_obj);
         self.upgrade_obj = if (info.upgrade != null) combinedUpgrade(request.headers) else null;
@@ -198,7 +204,6 @@ const H1MessageContext = struct {
         self.upgrade_obj = null;
         py.xdecref(self.offered_upgrade);
         self.offered_upgrade = null;
-        self.responded = false;
     }
 
     fn deinit(self: *H1MessageContext) void {
@@ -484,15 +489,18 @@ fn combinedUpgrade(headers: []const events.Header) py.Object {
     const out = c.PyBytes_FromStringAndSize(null, @intCast(len)) orelse return null;
     const dst: [*]u8 = @ptrCast(c.PyBytes_AsString(out));
     var at: usize = 0;
+    var written: usize = 0;
     for (headers) |h| {
         if (!asciiEqlIgnoreCase(h.name, "upgrade")) continue;
-        if (at != 0) {
+        if (written != 0) {
             @memcpy(dst[at..][0..2], ", ");
             at += 2;
         }
         @memcpy(dst[at..][0..h.value.len], h.value);
         at += h.value.len;
+        written += 1;
     }
+    std.debug.assert(at == len);
     return out;
 }
 
@@ -2719,7 +2727,9 @@ fn nextEventImpl(self_obj: ?*c.PyObject, eager_headers: bool) py.Object {
                     if (switches) {
                         const complete = if (e.writer) |w| w.messageComplete() else false;
                         const offered = if (e.message.offered_upgrade) |o| py.asBytes(o).? else "";
-                        const selected = status != 101 or core.h1.connection.selectsOfferedUpgrade(offered, ev.response.headers);
+                        // HTTP/1.0 has no 101 (RFC 9110 7.8).
+                        const selected = status != 101 or (!std.mem.eql(u8, ev.response.http_version, "1.0") and
+                            core.h1.connection.selectsOfferedUpgrade(offered, ev.response.headers));
                         if (!complete or !selected) {
                             e.pending.clear();
                             e.reader.poison(error.ProtocolError);
@@ -2730,6 +2740,7 @@ fn nextEventImpl(self_obj: ?*c.PyObject, eager_headers: bool) py.Object {
                         }
                     }
                     e.message.captureResponse(e.reader.takeHeadInfo());
+                    if (status >= 200 or status == 101) e.message.unanswered -|= 1;
                     // The connection is handed over, not closed.
                     if (switches) e.message.should_close = false;
                 }
@@ -2979,20 +2990,24 @@ fn send_request(self_obj: ?*c.PyObject, args: ?*c.PyObject) callconv(.c) py.Obje
         .h1 => |*e| {
             const w = e.ensureWriter() orelse return null;
             // A switch ends HTTP/1.1 at its response, so a request that may cause one is never pipelined.
-            const may_switch = std.mem.eql(u8, mb, "CONNECT") or core.h1.connection.upgrade(hdrs.headers) != null;
+            // A server ignores an Upgrade offer in an HTTP/1.0 request (RFC 9110 7.8).
+            const http_1_0 = std.mem.eql(u8, vb, "1.0") or std.mem.eql(u8, vb, "HTTP/1.0");
+            const offers_upgrade = !http_1_0 and core.h1.connection.upgrade(hdrs.headers) != null;
+            const may_switch = std.mem.eql(u8, mb, "CONNECT") or offers_upgrade;
             const in_flight_may_switch = std.mem.eql(u8, e.message.framingMethod(), "CONNECT") or e.message.offered_upgrade != null;
-            if (e.message.active_this_cycle and (may_switch or in_flight_may_switch)) {
+            if (e.message.unanswered > 0 and (may_switch or in_flight_may_switch)) {
                 return py.raise(
                     exceptions.LocalProtocolError,
-                    "a CONNECT or Upgrade request cannot be pipelined; start_next_cycle() after its response",
+                    "a CONNECT or Upgrade request cannot be pipelined with other requests",
                 );
             }
-            const offered: py.Object = if (core.h1.connection.upgrade(hdrs.headers) != null) combinedUpgrade(hdrs.headers) orelse return null else null;
+            const offered: py.Object = if (offers_upgrade) combinedUpgrade(hdrs.headers) orelse return null else null;
             w.sendRequest(mb, tb, vb, hdrs.headers) catch |err| {
                 py.xdecref(offered);
                 return raiseWrite(err);
             };
             e.message.rememberRequest(mb);
+            e.message.unanswered += 1;
             py.xdecref(e.message.offered_upgrade);
             e.message.offered_upgrade = offered;
             e.reader.setRequestMethod(mb);
@@ -3054,8 +3069,14 @@ fn send_response(self_obj: ?*c.PyObject, args: ?*c.PyObject) callconv(.c) py.Obj
         if (!e.reader.messageDone()) {
             return py.raise(exceptions.LocalProtocolError, "cannot switch protocols before the request is complete");
         }
-        if (e.message.responded) {
+        if (e.message.unanswered == 0) {
             return py.raise(exceptions.LocalProtocolError, "cannot switch protocols: the request was already answered");
+        }
+        if (e.message.unanswered > 1) {
+            return py.raise(exceptions.LocalProtocolError, "cannot switch protocols while an earlier request is unanswered");
+        }
+        if (status == 101 and e.message.expect_continue and !e.message.continue_sent) {
+            return py.raise(exceptions.LocalProtocolError, "send 100 Continue before a 101 to a request that expects it");
         }
         const offered = if (e.message.upgrade_obj) |o| py.asBytes(o).? else "";
         if (status == 101 and !core.h1.connection.selectsOfferedUpgrade(offered, hdrs.headers)) {
@@ -3089,7 +3110,7 @@ fn send_response(self_obj: ?*c.PyObject, args: ?*c.PyObject) callconv(.c) py.Obj
     const w = e.ensureWriter() orelse return null;
     w.sendResponse("1.1", @intCast(status), rb, header_slice, e.message.framingMethod()) catch |err| return raiseWrite(err);
     if (core.h1.connection.connectionHasClose(header_slice)) e.message.should_close = true;
-    if (status >= 200 or status == 101) e.message.responded = true;
+    if (status >= 200 or status == 101) e.message.unanswered -|= 1;
     if (switches) {
         e.reader.switchProtocol() catch unreachable; // messageDone() was checked above
         e.message.should_close = false;
@@ -3114,6 +3135,7 @@ fn send_informational(self_obj: ?*c.PyObject, args: ?*c.PyObject) callconv(.c) p
         if (!hdrs.borrow(hdrs_seq)) return null;
         w.sendInformational(@intCast(status), hdrs.headers) catch |err| return raiseWrite(err);
     }
+    if (status == 100) e.message.continue_sent = true;
     return py.none();
 }
 

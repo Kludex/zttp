@@ -589,6 +589,72 @@ def test_server_refuses_to_switch_after_answering_the_request() -> None:
     assert conn.data_to_send() == b""
 
 
+def test_client_does_not_send_a_connect_while_a_pipelined_response_is_owed() -> None:
+    conn = zttp.Connection(zttp.CLIENT)
+    for _ in range(2):
+        conn.send_request(b"GET", b"/", b"HTTP/1.1", [(b"host", b"example.com")])
+        conn.end_message()
+    conn.receive_data(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+    assert isinstance(conn.next_event(), zttp.Response)
+    assert isinstance(conn.next_event(), zttp.EndOfMessage)
+    conn.start_next_cycle()
+    with pytest.raises(zttp.LocalProtocolError, match="cannot be pipelined"):
+        conn.send_request(b"CONNECT", b"example.com:443", b"HTTP/1.1", CONNECT_HEADERS)
+
+
+def test_client_rejects_an_http_1_0_101() -> None:
+    conn = _client_sent(b"GET", b"/chat", UPGRADE_HEADERS)
+    conn.receive_data(b"HTTP/1.0 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+    with pytest.raises(zttp.RemoteProtocolError, match="offering its protocol"):
+        conn.next_event()
+
+
+def test_client_does_not_offer_an_upgrade_in_an_http_1_0_request() -> None:
+    conn = zttp.Connection(zttp.CLIENT)
+    conn.send_request(b"GET", b"/chat", b"1.0", UPGRADE_HEADERS)
+    conn.receive_data(SWITCHING_PROTOCOLS)
+    with pytest.raises(zttp.RemoteProtocolError, match="offering its protocol"):
+        conn.next_event()
+
+
+def test_server_combines_an_empty_upgrade_field_with_the_rest() -> None:
+    conn = zttp.Connection(zttp.SERVER)
+    conn.receive_data(
+        b"GET /chat HTTP/1.1\r\nHost: example.com\r\nConnection: Upgrade\r\nUpgrade: \r\nUpgrade: websocket\r\n\r\n"
+    )
+    assert isinstance(conn.next_event(), zttp.Request)
+    assert conn.upgrade() == b", websocket"
+    conn.send_response(101, [(b"upgrade", b"websocket"), (b"connection", b"upgrade")])
+    assert conn.next_event() is zttp.SWITCHED_PROTOCOL
+
+
+def test_server_refuses_to_switch_while_an_earlier_request_is_unanswered() -> None:
+    conn = zttp.Connection(zttp.SERVER)
+    conn.receive_data(
+        b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\nCONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n"
+    )
+    assert isinstance(conn.next_event(), zttp.Request)
+    conn.start_next_cycle()
+    assert isinstance(conn.next_event(), zttp.Request)
+    with pytest.raises(zttp.LocalProtocolError, match="earlier request is unanswered"):
+        conn.send_response(200)
+    assert conn.data_to_send() == b""
+
+
+def test_server_sends_100_continue_before_a_101_to_a_request_that_expects_it() -> None:
+    conn = zttp.Connection(zttp.SERVER)
+    conn.receive_data(
+        b"POST /chat HTTP/1.1\r\nHost: example.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"
+        b"Expect: 100-continue\r\nContent-Length: 0\r\n\r\n"
+    )
+    assert isinstance(conn.next_event(), zttp.Request)
+    with pytest.raises(zttp.LocalProtocolError, match="100 Continue"):
+        conn.send_response(101, [(b"upgrade", b"websocket"), (b"connection", b"upgrade")])
+    conn.send_informational(100)
+    conn.send_response(101, [(b"upgrade", b"websocket"), (b"connection", b"upgrade")])
+    assert conn.next_event() is zttp.SWITCHED_PROTOCOL
+
+
 def test_expect_continue_present() -> None:
     conn = zttp.Connection(zttp.SERVER)
     conn.receive_data(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\nExpect: 100-continue\r\n\r\n")
