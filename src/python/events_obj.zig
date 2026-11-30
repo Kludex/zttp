@@ -109,13 +109,16 @@ var settings_type: py.Object = null;
 var ping_type: py.Object = null;
 var window_update_type: py.Object = null;
 var header_block_type: py.Object = null;
-/// The two terminal sentinels: NEED_DATA (no event yet) and CONNECTION_CLOSED
-/// (the peer closed). Each is a unique instance compared with `is`; its bare
-/// type (NeedData / ConnectionClosed) is exposed so the Event union can name it.
+/// The terminal sentinels: NEED_DATA (no event yet), CONNECTION_CLOSED (the peer
+/// closed) and SWITCHED_PROTOCOL (HTTP/1.1 handed the connection to another protocol).
+/// Each is a unique instance compared with `is`; its bare type is exposed so the
+/// Event union can name it.
 var need_data_type: py.Object = null;
 var connection_closed_type: py.Object = null;
+var switched_protocol_type: py.Object = null;
 pub var need_data: py.Object = null;
 pub var connection_closed: py.Object = null;
+pub var switched_protocol: py.Object = null;
 
 // -- members (read-only attribute exposure) -----------------------------------
 
@@ -982,6 +985,7 @@ pub fn fromH1Event(ev: events.H1Event) py.Object {
         .end_of_message => |e| makeEom(e),
         .need_data => py.newRef(need_data),
         .connection_closed => py.newRef(connection_closed),
+        .switched_protocol => py.newRef(switched_protocol),
     };
 }
 
@@ -1239,10 +1243,12 @@ pub fn register(module: py.Object) bool {
     // union can name it.
     need_data_type = py.typeFromSpec(&need_data_spec);
     connection_closed_type = py.typeFromSpec(&connection_closed_spec);
-    if (need_data_type == null or connection_closed_type == null) return false;
+    switched_protocol_type = py.typeFromSpec(&switched_protocol_spec);
+    if (need_data_type == null or connection_closed_type == null or switched_protocol_type == null) return false;
     need_data = py.allocInstance(need_data_type);
     connection_closed = py.allocInstance(connection_closed_type);
-    if (need_data == null or connection_closed == null) return false;
+    switched_protocol = py.allocInstance(switched_protocol_type);
+    if (need_data == null or connection_closed == null or switched_protocol == null) return false;
 
     if (!buildInternTable()) return false;
 
@@ -1260,6 +1266,8 @@ pub fn register(module: py.Object) bool {
     _ = c.PyModule_AddObjectRef(module, "NeedData", need_data_type);
     _ = c.PyModule_AddObjectRef(module, "CONNECTION_CLOSED", connection_closed);
     _ = c.PyModule_AddObjectRef(module, "ConnectionClosed", connection_closed_type);
+    _ = c.PyModule_AddObjectRef(module, "SWITCHED_PROTOCOL", switched_protocol);
+    _ = c.PyModule_AddObjectRef(module, "SwitchedProtocol", switched_protocol_type);
     return true;
 }
 
@@ -1267,3 +1275,5 @@ var need_data_slots = [_]py.Slot{.{ .slot = 0, .pfunc = null }};
 var need_data_spec = py.Spec{ .name = "zttp.NeedData", .basicsize = @sizeOf(c.PyObject), .itemsize = 0, .flags = c.Py_TPFLAGS_DEFAULT, .slots = &need_data_slots };
 var connection_closed_slots = [_]py.Slot{.{ .slot = 0, .pfunc = null }};
 var connection_closed_spec = py.Spec{ .name = "zttp.ConnectionClosed", .basicsize = @sizeOf(c.PyObject), .itemsize = 0, .flags = c.Py_TPFLAGS_DEFAULT, .slots = &connection_closed_slots };
+var switched_protocol_slots = [_]py.Slot{.{ .slot = 0, .pfunc = null }};
+var switched_protocol_spec = py.Spec{ .name = "zttp.SwitchedProtocol", .basicsize = @sizeOf(c.PyObject), .itemsize = 0, .flags = c.Py_TPFLAGS_DEFAULT, .slots = &switched_protocol_slots };

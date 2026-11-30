@@ -221,8 +221,13 @@ class NeedData:
 class ConnectionClosed:
     """The type of the [`CONNECTION_CLOSED`][zttp.CONNECTION_CLOSED] sentinel."""
 
+@final
+class SwitchedProtocol:
+    """The type of the [`SWITCHED_PROTOCOL`][zttp.SWITCHED_PROTOCOL] sentinel."""
+
 NEED_DATA: Final[NeedData]
 CONNECTION_CLOSED: Final[ConnectionClosed]
+SWITCHED_PROTOCOL: Final[SwitchedProtocol]
 
 Event = (
     Request
@@ -236,6 +241,7 @@ Event = (
     | WindowUpdate
     | NeedData
     | ConnectionClosed
+    | SwitchedProtocol
 )
 
 class ProtocolError(Exception):
@@ -336,7 +342,9 @@ class H1Connection(Connection):
     def receive_data(self, data: Buffer, /) -> None:
         """Append a contiguous buffer to the parse buffer (an empty buffer signals EOF)."""
 
-    def receive_event(self, data: Buffer, /) -> Request | Response | Data | EndOfMessage | NeedData | ConnectionClosed:
+    def receive_event(
+        self, data: Buffer, /
+    ) -> Request | Response | Data | EndOfMessage | NeedData | ConnectionClosed | SwitchedProtocol:
         """Feed a contiguous buffer and return the first available event, or `NEED_DATA`."""
 
     def data_to_send(self) -> bytes:
@@ -365,6 +373,9 @@ class H1Connection(Connection):
 
     def upgrade(self) -> bytes | None:
         """The request's `Upgrade` token if it asked to upgrade (`Connection: upgrade`), else `None`."""
+
+    def trailing_data(self) -> bytes:
+        """Return the bytes received after the head that switched protocols, each byte once."""
 
 @final
 class H2Connection(Connection):

@@ -7,13 +7,22 @@ from tests.conftest import drain, drain_all
 
 
 def test_event_and_sentinels_public() -> None:
-    # Event and the two sentinels (constant + type) are importable from the
+    # Event and the sentinels (constant + type) are importable from the
     # package, not zttp._zttp.
-    for name in ("Event", "NeedData", "ConnectionClosed", "NEED_DATA", "CONNECTION_CLOSED"):
+    for name in (
+        "Event",
+        "NeedData",
+        "ConnectionClosed",
+        "SwitchedProtocol",
+        "NEED_DATA",
+        "CONNECTION_CLOSED",
+        "SWITCHED_PROTOCOL",
+    ):
         assert name in zttp.__all__
     # Each sentinel is a singleton compared with `is`, and its type is named.
     assert type(zttp.NEED_DATA) is zttp.NeedData
     assert type(zttp.CONNECTION_CLOSED) is zttp.ConnectionClosed
+    assert type(zttp.SWITCHED_PROTOCOL) is zttp.SwitchedProtocol
     ev: zttp.Event = zttp.Connection(zttp.SERVER).next_event()
     assert ev is zttp.NEED_DATA
 

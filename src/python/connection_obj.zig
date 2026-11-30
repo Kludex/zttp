@@ -151,6 +151,8 @@ const H1MessageContext = struct {
     active_this_cycle: bool = false,
     should_close: bool = false,
     upgrade_obj: py.Object = null,
+    /// Whether the request this client sent offered an upgrade, so a 101 to it may switch protocols.
+    upgrade_offered: bool = false,
 
     inline fn rememberRequest(self: *H1MessageContext, method: []const u8) void {
         self.active_this_cycle = true;
@@ -191,6 +193,7 @@ const H1MessageContext = struct {
         self.should_close = false;
         py.xdecref(self.upgrade_obj);
         self.upgrade_obj = null;
+        self.upgrade_offered = false;
     }
 
     fn deinit(self: *H1MessageContext) void {
@@ -460,6 +463,8 @@ fn rememberServerTicket(identity: []const u8, psk: [32]u8, lifetime: u32, age_ad
 /// The HTTP/1.1 engine: the pull-API reader, the writer, and the per-connection
 /// state the send path needs (the request method the next response answers, the
 /// keep-alive / upgrade signals captured at parse time).
+const switched_message = "the connection switched protocols; read the new protocol from the transport";
+
 const H1Engine = struct {
     /// Embedded by value: the engine is one allocation, so constructing a
     /// Connection does not pay a separate heap allocation for the Reader.
@@ -474,6 +479,10 @@ const H1Engine = struct {
 
     /// The writer, created on first use, or null with a Python error set.
     fn ensureWriter(self: *H1Engine) ?*Writer {
+        if (self.reader.switched()) {
+            _ = py.raise(exceptions.LocalProtocolError, switched_message);
+            return null;
+        }
         if (self.writer) |w| return w;
         const w = gpa.create(Writer) catch {
             _ = c.PyErr_NoMemory();
@@ -490,6 +499,10 @@ const H1Engine = struct {
     const head_split_min_feed = 1024;
 
     fn feedData(self: *H1Engine, data: []const u8, stable_owner: py.Object) bool {
+        if (self.reader.switched()) {
+            _ = py.raise(exceptions.LocalProtocolError, switched_message);
+            return false;
+        }
         self.pending.flushInto(&self.reader) catch |err| {
             _ = exceptions.raiseParse(err);
             return false;
@@ -2669,6 +2682,18 @@ fn nextEventImpl(self_obj: ?*c.PyObject, eager_headers: bool) py.Object {
                 if (ev == .request) {
                     if (!e.message.captureRequest(ev.request.method, e.reader.takeHeadInfo())) return null;
                 } else if (ev == .response) {
+                    // A 101 may only answer a complete request that offered an upgrade (RFC 9110 7.8).
+                    if (ev.response.status_code == 101) {
+                        const complete = if (e.writer) |w| w.messageComplete() else false;
+                        if (!e.message.upgrade_offered or !complete) {
+                            e.pending.clear();
+                            e.reader.poison(error.ProtocolError);
+                            return py.raise(
+                                exceptions.RemoteProtocolError,
+                                "received 101 Switching Protocols for a request that is incomplete or offered no upgrade",
+                            );
+                        }
+                    }
                     e.message.captureResponse(e.reader.takeHeadInfo());
                 }
                 return if (eager_headers)
@@ -2918,6 +2943,7 @@ fn send_request(self_obj: ?*c.PyObject, args: ?*c.PyObject) callconv(.c) py.Obje
             const w = e.ensureWriter() orelse return null;
             w.sendRequest(mb, tb, vb, hdrs.headers) catch |err| return raiseWrite(err);
             e.message.rememberRequest(mb);
+            e.message.upgrade_offered = core.h1.connection.upgrade(hdrs.headers) != null;
             e.reader.setRequestMethod(mb);
             if (core.h1.connection.shouldClose(vb, hdrs.headers)) e.message.should_close = true;
             return py.none();
@@ -2987,10 +3013,19 @@ fn send_response(self_obj: ?*c.PyObject, args: ?*c.PyObject) callconv(.c) py.Obj
         header_slice = expanded;
     }
 
+    const switches = core.h1.framing.responseSwitchesProtocol(e.message.framingMethod(), @intCast(status));
+    if (switches and !e.reader.messageDone()) {
+        return py.raise(exceptions.LocalProtocolError, "cannot switch protocols before the request is complete");
+    }
+    if (status == 101 and e.message.upgrade_obj == null) {
+        return py.raise(exceptions.LocalProtocolError, "a 101 response needs a request that offered an upgrade");
+    }
+
     const rb = core.h1.writer.reasonPhrase(@intCast(status));
     const w = e.ensureWriter() orelse return null;
     w.sendResponse("1.1", @intCast(status), rb, header_slice, e.message.framingMethod()) catch |err| return raiseWrite(err);
     if (core.h1.connection.connectionHasClose(header_slice)) e.message.should_close = true;
+    if (switches) e.reader.switchProtocol() catch unreachable; // messageDone() was checked above
     return py.none();
 }
 
@@ -3200,6 +3235,7 @@ fn next_message(self_obj: ?*c.PyObject, _: ?*c.PyObject) callconv(.c) py.Object 
     // Convenience for keep-alive: reset the reader for the next request/response.
     const self: *ConnectionObject = @ptrCast(self_obj.?);
     const e = h1(self) orelse return null;
+    if (e.reader.switched()) return py.raise(exceptions.LocalProtocolError, switched_message);
     e.reader.reset() catch return py.raise(
         exceptions.LocalProtocolError,
         "cannot start the next cycle before the current message is complete",
@@ -3212,6 +3248,17 @@ fn should_close(self_obj: ?*c.PyObject, _: ?*c.PyObject) callconv(.c) py.Object 
     const self: *ConnectionObject = @ptrCast(self_obj.?);
     const e = h1(self) orelse return null;
     return py.boolean(e.message.should_close);
+}
+
+/// Hand back the bytes received after the head that switched protocols, then every byte buffered since.
+fn trailing_data(self_obj: ?*c.PyObject, _: ?*c.PyObject) callconv(.c) py.Object {
+    const self: *ConnectionObject = @ptrCast(self_obj.?);
+    const e = h1(self) orelse return null;
+    if (!e.reader.switched()) {
+        return py.raise(exceptions.LocalProtocolError, "trailing_data() is only available once the connection switched protocols");
+    }
+    e.pending.flushInto(&e.reader) catch |err| return exceptions.raiseParse(err);
+    return py.fromBytes(e.reader.takeTrailingData());
 }
 
 fn upgrade(self_obj: ?*c.PyObject, _: ?*c.PyObject) callconv(.c) py.Object {
@@ -3433,6 +3480,7 @@ var h1_methods = [_]py.MethodDef{
     .{ .ml_name = "send_data", .ml_meth = lockedConnectionMethod(send_data), .ml_flags = c.METH_O, .ml_doc = "Serialize a run of body bytes (chunk-framed if the head was chunked)." },
     .{ .ml_name = "end_message", .ml_meth = lockedConnectionMethod(end_message), .ml_flags = c.METH_VARARGS, .ml_doc = "End the outgoing message: end_message(trailers=None)." },
     .{ .ml_name = "should_close", .ml_meth = lockedConnectionMethod(should_close), .ml_flags = c.METH_NOARGS, .ml_doc = "Whether the connection must close after the last request/response (Connection: close / HTTP/1.0 / close-delimited response). Covers both the head parsed from the peer and one serialized locally." },
+    .{ .ml_name = "trailing_data", .ml_meth = lockedConnectionMethod(trailing_data), .ml_flags = c.METH_NOARGS, .ml_doc = "Return the bytes received after the head that switched protocols (a 101, or a 2xx to CONNECT). Each byte is returned once." },
     .{ .ml_name = "upgrade", .ml_meth = lockedConnectionMethod(upgrade), .ml_flags = c.METH_NOARGS, .ml_doc = "The last request's Upgrade value if it asked to upgrade (Connection: upgrade), else None." },
     .{ .ml_name = null, .ml_meth = null, .ml_flags = 0, .ml_doc = null },
 };

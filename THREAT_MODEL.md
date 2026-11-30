@@ -27,7 +27,8 @@ Out of scope (by design - see [Integrator responsibilities](#integrator-responsi
 
 - Sockets, TLS *termination* (HTTP/1.1 and HTTP/2 run over the integrator's
   TLS), timeouts, and connection concurrency.
-- WebSocket / `Upgrade` (other than h2c) / `CONNECT` tunnel semantics.
+- The protocol after an HTTP/1.1 switch: WebSocket framing, or whatever runs inside a
+  `CONNECT` tunnel. zttp detects the switch and hands the bytes back (below).
 - URL, query-string, cookie, multipart, and form parsing.
 - Authentication, authorization, and application logic.
 
@@ -276,11 +277,15 @@ them wrong can reintroduce a smuggling or DoS class that the core sidesteps.
    responsibility is to send the request through the **same** `Connection` so the
    method is known; parsing a response on a connection that never saw the request
    will desynchronize a keep-alive stream.
-4. **`Upgrade` / `CONNECT` / `101`.** zttp has no tunnel awareness. After a
-   protocol switch the integrator must stop feeding bytes to zttp as HTTP/1.1,
-   must not call `start_next_cycle()` on a tunneled connection, and must strip
-   hop-by-hop `Connection`/`Upgrade` headers itself. **This is the highest-risk
-   integration point and must be designed before any upgrade feature is added.**
+4. **`Upgrade` / `CONNECT` / `101`.** A `101`, or a `2xx` to `CONNECT`, switches an
+   HTTP/1.1 connection, in both roles. zttp accepts a `101` only for a complete
+   request that offered an upgrade, ignores framing headers on a `2xx` to `CONNECT`
+   and refuses to send them, and then stops parsing: `next_event()` returns
+   `SWITCHED_PROTOCOL`, and `receive_data()`, `start_next_cycle()` and every send
+   raise `LocalProtocolError`. The integrator must call `trailing_data()` for the
+   bytes that arrived after the head and hand them to the new protocol before
+   reading the transport again, and must strip hop-by-hop `Connection`/`Upgrade`
+   headers itself.
 5. **HTTP/1.0 policy.** zttp's framing is version-agnostic. RFC rules such as
    "an HTTP/1.0 message must not use chunked" and the 1.0-vs-1.1 keep-alive
    defaults belong in a version-aware connection layer the integrator provides.
@@ -319,8 +324,9 @@ These are not defects in the current parser; they are the places where the
 *system* can still go wrong:
 
 - **Misuse of the integration contract** (items 3-5 above) - parsing a response
-  on a connection that never sent the request, or a mishandled `CONNECT`, can
-  desynchronize a stream that the core itself parses correctly.
+  on a connection that never sent the request, or reading the transport after a
+  protocol switch without first taking `trailing_data()`, can desynchronize a
+  stream that the core itself parses correctly.
 - **The h2→h1 downgrade boundary (integrator responsibility 10).** zttp's
   inbound validation makes an H2 request *safe to read*, but the H1 request a
   proxy *synthesizes* from it is the proxy's to keep unambiguous. The residual
@@ -353,10 +359,9 @@ These are not defects in the current parser; they are the places where the
   adversarial exposure than the H1/H2 paths; the transport's threat surface
   (amplification, key/packet handling) is broad. Treat it as the least
   battle-tested protocol.
-- **Future features.** Adding body/form/multipart parsing, or WebSocket/`CONNECT`
-  tunnel support, brings new CVE classes (e.g. decompression bombs, tunnel
-  desync) into scope; they must be designed with the same strict-reject
-  discipline.
+- **Future features.** Adding body/form/multipart parsing, or WebSocket framing,
+  brings new CVE classes (e.g. decompression bombs) into scope; they must be
+  designed with the same strict-reject discipline.
 
 ## Reporting a vulnerability
 

@@ -75,6 +75,12 @@ pub fn responseForbidsTransferEncoding(method: []const u8, status: u16) bool {
     return eqIgnoreCase(method, "CONNECT") and status >= 200 and status < 300;
 }
 
+/// Whether this response switches the connection away from HTTP/1.1: a 101 Switching Protocols, or a 2xx to
+/// CONNECT, which turns the connection into a tunnel (RFC 9110 7.8, 9.3.6).
+pub fn responseSwitchesProtocol(method: []const u8, status: u16) bool {
+    return status == 101 or (eqIgnoreCase(method, "CONNECT") and status / 100 == 2);
+}
+
 pub const FramingOptions = struct {
     /// Responses to HEAD, 1xx/204/304, and the connect side have no body
     /// regardless of headers (RFC 9112 6.3). The connection layer sets this.
