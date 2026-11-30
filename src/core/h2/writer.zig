@@ -361,6 +361,16 @@ test "sendData splits at the peer max frame size" {
     try testing.expect(Flags.has(f2.header.flags, Flags.end_stream));
 }
 
+test "sendPreface queues nothing when the SETTINGS are rejected" {
+    var w = Writer.init(testing.allocator, .client);
+    defer w.deinit();
+    try testing.expectError(error.LocalProtocol, w.sendPreface(&.{.{ 0x1_0000, 0 }}));
+    try testing.expectEqual(@as(usize, 0), w.pending().len);
+    try w.sendPreface(&.{});
+    try testing.expectEqualStrings(constants.CLIENT_PREFACE, w.pending()[0..constants.CLIENT_PREFACE.len]);
+    try testing.expectEqual(constants.CLIENT_PREFACE.len + constants.FRAME_HEADER_LEN, w.pending().len);
+}
+
 test "sendPreface can be retried after each allocation failure" {
     const Connection = @import("connection.zig").Connection;
     const Event = @import("../events.zig").H2Event;
