@@ -136,9 +136,36 @@ def handle(event: zttp.Event) -> None:
             ...
 ```
 
-A connection only ever yields the events its protocol has: HTTP/1.1 never
-produces a `stream_id`-bearing control event, and only HTTP/2 produces `Ping` or
-`WindowUpdate`. The union is the widest of the three.
+A connection only ever yields the events its protocol has, and its
+`next_event()` is typed that way:
+
+| Connection | `next_event()` returns |
+| --- | --- |
+| `H1Connection` | `zttp.H1Event` |
+| `H2Connection` | `zttp.H2Event` |
+| `H3Connection` | `zttp.H3Event` |
+
+`Event` is the union of the three. Annotate against the per-protocol union when you
+handle one protocol, so a type checker can tell you the `match` covers every event:
+
+```python
+from typing import assert_never
+
+import zttp
+
+
+def handle(conn: zttp.H1Connection) -> None:
+    match event := conn.next_event():
+        case zttp.Request() | zttp.Response() | zttp.Data() | zttp.EndOfMessage():
+            ...
+        case zttp.NeedData() | zttp.ConnectionClosed():
+            ...
+        case _:
+            assert_never(event)
+```
+
+If a release adds an event to a protocol, that `assert_never` fails type checking
+until you handle it.
 
 ## Demultiplexing a shared UDP socket
 

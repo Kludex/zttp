@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from typing import assert_never
+
 import pytest
 
 import zttp
@@ -16,6 +18,37 @@ def test_event_and_sentinels_public() -> None:
     assert type(zttp.CONNECTION_CLOSED) is zttp.ConnectionClosed
     ev: zttp.Event = zttp.Connection(zttp.SERVER).next_event()
     assert ev is zttp.NEED_DATA
+
+
+def test_per_protocol_event_unions_are_public() -> None:
+    for name in ("H1Event", "H2Event", "H3Event"):
+        assert name in zttp.__all__
+    assert zttp.Event == zttp.H1Event | zttp.H2Event | zttp.H3Event
+
+
+def test_h1_next_event_covers_only_http1_events() -> None:
+    conn = zttp.Connection(zttp.SERVER)
+    conn.receive_data(b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")
+    match event := conn.next_event():
+        case zttp.Request() | zttp.Response() | zttp.Data() | zttp.EndOfMessage():
+            assert isinstance(event, zttp.Request)
+        case zttp.NeedData() | zttp.ConnectionClosed():
+            pytest.fail("expected a Request")
+        case _:
+            assert_never(event)
+
+
+def test_h2_next_event_covers_only_http2_events() -> None:
+    conn = zttp.Connection(zttp.SERVER, zttp.HTTP2)
+    match event := conn.next_event():
+        case zttp.Request() | zttp.Response() | zttp.Data() | zttp.EndOfMessage():
+            pytest.fail("expected NEED_DATA")
+        case zttp.RstStream() | zttp.GoAway() | zttp.Settings() | zttp.Ping() | zttp.WindowUpdate():
+            pytest.fail("expected NEED_DATA")
+        case zttp.NeedData():
+            assert event is zttp.NEED_DATA
+        case _:
+            assert_never(event)
 
 
 def test_connection_closed_is_a_singleton() -> None:

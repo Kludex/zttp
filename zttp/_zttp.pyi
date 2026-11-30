@@ -224,6 +224,10 @@ class ConnectionClosed:
 NEED_DATA: Final[NeedData]
 CONNECTION_CLOSED: Final[ConnectionClosed]
 
+H1Event = Request | Response | Data | EndOfMessage | NeedData | ConnectionClosed
+H2Event = Request | Response | Data | EndOfMessage | RstStream | GoAway | Settings | Ping | WindowUpdate | NeedData
+H3Event = Request | Response | Data | EndOfMessage | RstStream | GoAway | Settings | NeedData | ConnectionClosed
+
 Event = (
     Request
     | Response
@@ -336,7 +340,10 @@ class H1Connection(Connection):
     def receive_data(self, data: Buffer, /) -> None:
         """Append a contiguous buffer to the parse buffer (an empty buffer signals EOF)."""
 
-    def receive_event(self, data: Buffer, /) -> Request | Response | Data | EndOfMessage | NeedData | ConnectionClosed:
+    def next_event(self) -> H1Event:
+        """Return the next parse event, or the `NEED_DATA` sentinel if more bytes are needed."""
+
+    def receive_event(self, data: Buffer, /) -> H1Event:
         """Feed a contiguous buffer and return the first available event, or `NEED_DATA`."""
 
     def data_to_send(self) -> bytes:
@@ -374,6 +381,9 @@ class H2Connection(Connection):
         send_window: The connection-level send window in bytes (may go negative
             after a `SETTINGS` shrink).
     """
+
+    def next_event(self) -> H2Event:
+        """Return the next parse event, or the `NEED_DATA` sentinel if more bytes are needed."""
 
     send_window: int
     def receive_data(self, data: Buffer, /) -> None:
@@ -416,6 +426,9 @@ class H3Connection(Connection):
     credentials default to an ephemeral local identity; `now` is the integrator's
     monotonic clock, in the unit later fed to `handle_timeout`.
     """
+
+    def next_event(self) -> H3Event:
+        """Return the next parse event, or the `NEED_DATA` sentinel if more bytes are needed."""
 
     def data_to_send(self) -> list[bytes]:
         """Return and clear the pending outgoing UDP datagrams, one per list element."""
