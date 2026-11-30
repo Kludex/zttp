@@ -2665,8 +2665,15 @@ test "trailer framing can resume after each writer allocation failure" {
 }
 
 test "DATA flushing can resume after each writer allocation failure" {
-    const body = "x" ** 60000;
+    // Distinct bytes, so retaining the wrong part of the queue cannot pass on length alone.
+    const body: [60000]u8 = comptime blk: {
+        @setEvalBranchQuota(200_000);
+        var b: [60000]u8 = undefined;
+        for (&b, 0..) |*c, i| c.* = @intCast(i % 251);
+        break :blk b;
+    };
     var failures: usize = 0;
+    var failures_after_a_frame: usize = 0;
     for (0..8) |fail_index| {
         var failing = testing.FailingAllocator.init(testing.allocator, .{});
         var writer = writer_mod.Writer.init(failing.allocator(), .client);
@@ -2677,10 +2684,11 @@ test "DATA flushing can resume after each writer allocation failure" {
         const id = try writer.sendRequest("POST", "/", "https", "example.org", &.{}, false);
         failing.fail_index = failing.alloc_index + fail_index;
         failing.resize_fail_index = failing.resize_index;
-        conn.sendStreamData(&writer, id, body, true) catch |err| {
+        conn.sendStreamData(&writer, id, &body, true) catch |err| {
             try testing.expectEqual(error.OutOfMemory, err);
             const sent: usize = @intCast(65535 - conn.connSendWindow());
             try testing.expectEqual(body.len - sent, conn.streamPendingBytes(id).?);
+            if (sent > 0) failures_after_a_frame += 1;
             failing.fail_index = std.math.maxInt(usize);
             failing.resize_fail_index = std.math.maxInt(usize);
             try conn.flushSendable(&writer);
@@ -2704,11 +2712,12 @@ test "DATA flushing can resume after each writer allocation failure" {
                 else => {},
             }
         }
-        try testing.expectEqualStrings(body, received.items);
+        try testing.expectEqualSlices(u8, &body, received.items);
         try testing.expectEqual(@as(usize, 1), endings);
         if (!failing.has_induced_failure) break;
     }
     try testing.expect(failures >= 2);
+    try testing.expect(failures_after_a_frame >= 1);
 }
 
 test "request trailers register a stream without preceding body data" {
