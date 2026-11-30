@@ -481,7 +481,9 @@ pub const Reader = struct {
         });
         self.switch_after_message = switches;
         self.enterBody(framing);
-        self.head_info = .{ .should_close = semantics.shouldClose(st.http_version) or framing == .until_close };
+        // A switching response hands the connection over; it is not closed after it.
+        const closes = semantics.shouldClose(st.http_version) or framing == .until_close;
+        self.head_info = .{ .should_close = !switches and closes };
         self.head_info_pending = true;
         return .{ .response = .{
             .status_code = st.status_code,
@@ -919,6 +921,15 @@ test "client switches protocols after a 101 response" {
     try t.expect((try r.nextEvent()) == .end_of_message);
     try t.expect((try r.nextEvent()) == .switched_protocol);
     try t.expectEqualStrings("\x81\x05hello", r.trailingData());
+}
+
+test "client does not report a switching response as closing" {
+    var r = Reader.init(t.allocator, .client);
+    defer r.deinit();
+    r.setRequestMethod("CONNECT");
+    try r.feed("HTTP/1.0 200 Connection established\r\nConnection: close\r\n\r\n");
+    _ = try r.nextEvent();
+    try t.expect(!r.takeHeadInfo().should_close);
 }
 
 test "server switches protocols once the request is complete" {

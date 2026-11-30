@@ -295,7 +295,10 @@ pub const Writer = struct {
         if (responseSwitchesProtocol(request_method, status) and hasHeader(hdrs, "content-length")) {
             return error.InvalidField;
         }
-        try self.writeStatusLine(try normalizeVersion(version), status, reason, hdrs);
+        const ver = try normalizeVersion(version);
+        // HTTP/1.0 has no 101 (RFC 9110 7.8).
+        if (status == 101 and std.mem.eql(u8, ver, "1.0")) return error.InvalidField;
+        try self.writeStatusLine(ver, status, reason, hdrs);
         if (responseIsBodyless(request_method, status)) {
             self.state = .body_none;
             self.body_remaining = 0;
@@ -555,6 +558,7 @@ test "a response that switches protocols rejects Content-Length before output" {
     const hdrs = [_]Header{.{ .name = "Content-Length", .value = "0" }};
     try t.expectError(error.InvalidField, wr.sendResponse("1.1", 200, "OK", &hdrs, "CONNECT"));
     try t.expectError(error.InvalidField, wr.sendResponse("1.1", 101, "Switching Protocols", &hdrs, "GET"));
+    try t.expectError(error.InvalidField, wr.sendResponse("1.0", 101, "Switching Protocols", &.{}, "GET"));
     try t.expectEqualStrings("", wr.pending());
     try wr.sendResponse("1.1", 407, "Proxy Authentication Required", &hdrs, "CONNECT");
 }
