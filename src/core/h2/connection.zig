@@ -894,8 +894,15 @@ pub const Connection = struct {
         // subsequent peer DATA on the closed stream would be classified valid and
         // surfaced instead of rejected as STREAM_CLOSED.
         if (!self.isIdle(id)) return;
-        if (id > self.highest_local_id) self.highest_local_id = id;
         self.openStream(id) catch return error.OutOfMemory;
+        // Only once the stream exists: a failed insert must leave the id idle so a retry can open it.
+        if (id > self.highest_local_id) self.highest_local_id = id;
+    }
+
+    /// Reserve room for one more stream, so a `registerSendStream` that follows cannot fail. Call it before
+    /// framing a request's HEADERS, so an allocation failure cannot leave HEADERS queued for an unregistered stream.
+    pub fn reserveSendStream(self: *Connection) error{OutOfMemory}!void {
+        try self.streams.ensureUnusedCapacity(self.gpa, 1);
     }
 
     /// Mark that the response on `id` will carry no body (the request method is
@@ -2704,6 +2711,39 @@ test "flushSendable evicts the streams it finished when a later flush fails" {
     try conn.flushSendable(&writer);
     try testing.expectEqual(@as(?usize, null), conn.streamPendingBytes(first));
     try testing.expectEqual(@as(?usize, null), conn.streamPendingBytes(second));
+}
+
+test "registerSendStream can be retried after an allocation failure" {
+    var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    var conn = Connection.init(failing.allocator(), .client);
+    defer conn.deinit();
+    var writer = writer_mod.Writer.init(testing.allocator, .client);
+    defer writer.deinit();
+    try writer.sendPreface(&.{});
+    const id = try writer.sendRequest("POST", "/", "https", "example.org", &.{}, false);
+
+    try testing.expectError(error.OutOfMemory, conn.registerSendStream(id));
+    try testing.expectEqual(@as(?usize, null), conn.streamPendingBytes(id));
+
+    failing.fail_index = std.math.maxInt(usize);
+    try conn.registerSendStream(id);
+    try conn.sendStreamData(&writer, id, "hello", true);
+    try testing.expectEqual(@as(?usize, 0), conn.streamPendingBytes(id));
+}
+
+test "registerSendStream does not allocate after reserveSendStream" {
+    var failing = testing.FailingAllocator.init(testing.allocator, .{});
+    var conn = Connection.init(failing.allocator(), .client);
+    defer conn.deinit();
+    var writer = writer_mod.Writer.init(testing.allocator, .client);
+    defer writer.deinit();
+    try writer.sendPreface(&.{});
+
+    try conn.reserveSendStream();
+    const id = try writer.sendRequest("GET", "/", "https", "example.org", &.{}, true);
+    failing.fail_index = failing.alloc_index;
+    try conn.registerSendStream(id);
+    try testing.expectEqual(@as(?usize, 0), conn.streamPendingBytes(id));
 }
 
 test "DATA flushing can resume after each writer allocation failure" {
