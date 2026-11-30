@@ -23,6 +23,8 @@ def events_from(conn: zttp.H1Connection, data: bytes):
     event = conn.receive_event(data)
     while event is not zttp.NEED_DATA:
         yield event
+        if event is zttp.SWITCHED_PROTOCOL:
+            return
         event = conn.next_event()
 ```
 
@@ -413,24 +415,34 @@ conn.next_event()
 
 print(conn.upgrade())
 conn.send_response(101, [(b"Upgrade", b"websocket"), (b"Connection", b"Upgrade")])
+print(conn.data_to_send())
 print(conn.next_event() is zttp.SWITCHED_PROTOCOL)
 print(conn.trailing_data())
 #> b'websocket'
+#> b'HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n'
 #> True
 #> b'\x81\x05hello'
 ```
 
 On the server, the connection switches when you send the `101`, or a `2xx` to a
-`CONNECT`. Bytes the client sent early are still waiting in `trailing_data()`.
+`CONNECT`. Write `data_to_send()` to the transport before anything from the new
+protocol. Bytes the client sent early are still waiting in `trailing_data()`.
+
+Answer the request before you call `start_next_cycle()`: once the next cycle has
+started, the connection can no longer switch.
 
 ### What zttp enforces
 
 | Rule | Why |
 | --- | --- |
-| A `101` needs a complete request that offered an upgrade. The client raises `RemoteProtocolError` otherwise, and the server refuses to send it. | A `101` nobody asked for, or one that arrives mid-body, would make the peers disagree about where HTTP ends. |
+| A `101` needs a complete request, and its `Upgrade` header must name only protocols the request offered. The client raises `RemoteProtocolError` otherwise, and the server refuses to send it. | A `101` nobody asked for, one that picks a protocol the client can't speak, or one that arrives mid-body would make the peers disagree about what the bytes mean. |
 | A server can't switch before it has read the whole request. | Unread body bytes would be handed to the new protocol. |
-| A server won't send `Content-Length` or `Transfer-Encoding` on a `2xx` to `CONNECT`. | RFC 9110 9.3.6 forbids it. |
+| A server won't send `Content-Length` or `Transfer-Encoding` on a `101` or a `2xx` to `CONNECT`. | Neither response has a body (RFC 9110 8.6, 9.3.6). |
 | After the switch, `receive_data()`, `start_next_cycle()` and every `send_*` method raise `LocalProtocolError`. | Bytes fed to zttp would be buffered behind a parser that no longer reads them, and HTTP/1.1 output would corrupt the new protocol. |
+
+!!! warning "Stop your read loop at `SWITCHED_PROTOCOL`"
+    `next_event()` returns `SWITCHED_PROTOCOL` on every call after the switch, so a
+    loop that only waits for `NEED_DATA` never ends.
 
 !!! warning "Call `trailing_data()` before you read from the transport"
     Bytes that arrived in the same read as the head are already inside zttp. If

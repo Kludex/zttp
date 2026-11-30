@@ -263,13 +263,23 @@ pub const Reader = struct {
         return self.state == .switched;
     }
 
-    /// The bytes received after the head that switched protocols, including any fed since. Each byte is returned
-    /// once. The slice borrows the input buffer and is valid until the next `feed`.
-    pub fn takeTrailingData(self: *Reader) []const u8 {
+    /// Whether a switch is accepted: the connection switched, or a client parsed a response that switches it
+    /// and has yet to surface its EndOfMessage. Nothing more may be written as HTTP/1.1 from that point.
+    pub fn switching(self: *const Reader) bool {
+        return self.state == .switched or self.switch_after_message;
+    }
+
+    /// The bytes received after the head that switched protocols, including any fed since. The slice borrows the
+    /// input buffer and is valid until the next `feed`. Call `consumeTrailingData` once they are copied.
+    pub fn trailingData(self: *const Reader) []const u8 {
         std.debug.assert(self.state == .switched);
-        const rest = self.buf.items[self.consumed..];
+        return self.buf.items[self.consumed..];
+    }
+
+    /// Mark the bytes `trailingData` returned as handed over, so each byte is returned once.
+    pub fn consumeTrailingData(self: *Reader) void {
+        std.debug.assert(self.state == .switched);
         self.consumed = self.buf.items.len;
-        return rest;
     }
 
     /// Consume the connection semantics attached to the head event that was
@@ -393,9 +403,15 @@ pub const Reader = struct {
             error.BareLf => return error.InvalidLine,
         }).?;
 
+        // A client needs the status before the fields: a 2xx to CONNECT ignores their framing.
+        const status_line = if (self.role == .client) try headers_mod.parseStatusLine(first) else null;
+        const method = self.request_method[0..self.request_method_len];
+        const switches = if (status_line) |st| framing_mod.responseSwitchesProtocol(method, st.status_code) else false;
+        const tunnel = switches and status_line.?.status_code != 101;
+
         self.headers.clearRetainingCapacity();
         self.headers.ensureTotalCapacity(self.gpa, scan.header_count) catch return error.MessageTooLong;
-        var semantics = connection_mod.HeadSemantics{};
+        var semantics = connection_mod.HeadSemantics{ .ignore_framing = tunnel };
         var header_bytes: usize = 0;
         while (sc.line(self.limits.max_line, strict) catch |e| switch (e) {
             error.MessageTooLong => return error.MessageTooLong,
@@ -441,7 +457,7 @@ pub const Reader = struct {
             } };
         }
 
-        const st = try headers_mod.parseStatusLine(first);
+        const st = status_line.?;
         if (st.status_code / 100 == 1 and st.status_code != 101) {
             // Informational responses are not the final response to the request:
             // surface the head, then keep reading the final response without
@@ -457,10 +473,6 @@ pub const Reader = struct {
                 .headers = self.headers.items,
             } };
         }
-        const method = self.request_method[0..self.request_method_len];
-        const switches = framing_mod.responseSwitchesProtocol(method, st.status_code);
-        // A client ignores Transfer-Encoding and Content-Length on a 2xx to CONNECT (RFC 9110 9.3.6).
-        const tunnel = switches and st.status_code != 101;
         const framing: Framing = if (tunnel) .none else try semantics.framing.finish(.{
             .bodyless = framing_mod.responseIsBodyless(method, st.status_code),
             .forbid_transfer_encoding = framing_mod.responseForbidsTransferEncoding(method, st.status_code),
@@ -870,15 +882,18 @@ test "client switches to a tunnel after a 2xx to CONNECT and ignores its framing
     var r = Reader.init(t.allocator, .client);
     defer r.deinit();
     r.setRequestMethod("CONNECT");
-    try r.feed("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\nTUNNEL");
+    try r.feed("HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\nContent-Length: nope\r\n\r\nTUNNEL");
     try t.expectEqual(@as(u16, 200), (try r.nextEvent()).response.status_code);
     try t.expect((try r.nextEvent()) == .end_of_message);
     try t.expect((try r.nextEvent()) == .switched_protocol);
     try t.expect((try r.nextEvent()) == .switched_protocol);
-    try t.expectEqualStrings("TUNNEL", r.takeTrailingData());
+    try t.expectEqualStrings("TUNNEL", r.trailingData());
+    try t.expectEqualStrings("TUNNEL", r.trailingData());
+    r.consumeTrailingData();
     try r.feed("MORE");
-    try t.expectEqualStrings("MORE", r.takeTrailingData());
-    try t.expectEqualStrings("", r.takeTrailingData());
+    try t.expectEqualStrings("MORE", r.trailingData());
+    r.consumeTrailingData();
+    try t.expectEqualStrings("", r.trailingData());
     try t.expectError(error.MessageInProgress, r.reset());
 }
 
@@ -902,7 +917,7 @@ test "client switches protocols after a 101 response" {
     try t.expectEqual(@as(u16, 101), (try r.nextEvent()).response.status_code);
     try t.expect((try r.nextEvent()) == .end_of_message);
     try t.expect((try r.nextEvent()) == .switched_protocol);
-    try t.expectEqualStrings("\x81\x05hello", r.takeTrailingData());
+    try t.expectEqualStrings("\x81\x05hello", r.trailingData());
 }
 
 test "server switches protocols once the request is complete" {
@@ -913,7 +928,7 @@ test "server switches protocols once the request is complete" {
     try t.expect((try r.nextEvent()) == .need_data);
     try r.switchProtocol();
     try t.expect((try r.nextEvent()) == .switched_protocol);
-    try t.expectEqualStrings("TUNNEL", r.takeTrailingData());
+    try t.expectEqualStrings("TUNNEL", r.trailingData());
 }
 
 test "server cannot switch protocols before the request body is read" {

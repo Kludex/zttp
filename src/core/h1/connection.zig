@@ -30,6 +30,8 @@ fn listContains(value: []const u8, token: []const u8) bool {
 /// state after parsing the request/status line.
 pub const HeadSemantics = struct {
     framing: framing.Analyzer = .{},
+    /// Skip Content-Length and Transfer-Encoding, which a client ignores on a 2xx to CONNECT (RFC 9110 9.3.6).
+    ignore_framing: bool = false,
     has_close: bool = false,
     has_keep_alive: bool = false,
     has_upgrade_token: bool = false,
@@ -38,7 +40,7 @@ pub const HeadSemantics = struct {
     host_count: usize = 0,
 
     pub fn add(self: *HeadSemantics, h: Header) ParseError!void {
-        try self.framing.add(h);
+        if (!self.ignore_framing) try self.framing.add(h);
 
         if (eqIgnoreCase(h.name, "host")) {
             self.host_count += 1;
@@ -121,6 +123,22 @@ pub fn upgrade(headers: []const Header) ?[]const u8 {
     return if (has_upgrade_token) upgrade_value else null;
 }
 
+/// Whether a 101's `Upgrade` fields select only protocols from `offered`, the request's `Upgrade` value
+/// (RFC 9110 7.8). A 101 with no `Upgrade` field, or an empty one, selects nothing and fails.
+pub fn selectsOfferedUpgrade(offered: []const u8, headers: []const Header) bool {
+    var selected_any = false;
+    for (headers) |h| {
+        if (!eqIgnoreCase(h.name, "upgrade")) continue;
+        var it = std.mem.splitScalar(u8, h.value, ',');
+        while (it.next()) |raw| {
+            const token = trimOws(raw);
+            if (token.len == 0 or !listContains(offered, token)) return false;
+            selected_any = true;
+        }
+    }
+    return selected_any;
+}
+
 /// Whether the request carries `Expect: 100-continue` (RFC 9110 10.1.1). This
 /// standalone scan remains part of the public core API for integrations that
 /// did not build `HeadSemantics` incrementally.
@@ -174,6 +192,20 @@ test "upgrade: header present but not in Connection token list" {
 test "upgrade: Connection lists upgrade but no Upgrade header" {
     const h = [_]Header{.{ .name = "Connection", .value = "upgrade" }};
     try t.expect(upgrade(&h) == null);
+}
+
+test "selectsOfferedUpgrade: a 101 may only select offered protocols" {
+    const websocket = [_]Header{.{ .name = "Upgrade", .value = "WebSocket" }};
+    const both = [_]Header{.{ .name = "Upgrade", .value = "h2c, websocket" }};
+    const other = [_]Header{.{ .name = "Upgrade", .value = "h2c" }};
+    const empty = [_]Header{.{ .name = "Upgrade", .value = " " }};
+    try std.testing.expect(selectsOfferedUpgrade("websocket", &websocket));
+    try std.testing.expect(selectsOfferedUpgrade("h2c, websocket", &both));
+    try std.testing.expect(!selectsOfferedUpgrade("websocket", &both));
+    try std.testing.expect(!selectsOfferedUpgrade("websocket", &other));
+    try std.testing.expect(!selectsOfferedUpgrade("websocket", &empty));
+    try std.testing.expect(!selectsOfferedUpgrade("websocket", &.{}));
+    try std.testing.expect(!selectsOfferedUpgrade("", &websocket));
 }
 
 test "expectsContinue" {

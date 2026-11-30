@@ -342,9 +342,7 @@ class H1Connection(Connection):
     def receive_data(self, data: Buffer, /) -> None:
         """Append a contiguous buffer to the parse buffer (an empty buffer signals EOF)."""
 
-    def receive_event(
-        self, data: Buffer, /
-    ) -> Request | Response | Data | EndOfMessage | NeedData | ConnectionClosed | SwitchedProtocol:
+    def receive_event(self, data: Buffer, /) -> Request | Response | Data | EndOfMessage | NeedData | ConnectionClosed:
         """Feed a contiguous buffer and return the first available event, or `NEED_DATA`."""
 
     def data_to_send(self) -> bytes:

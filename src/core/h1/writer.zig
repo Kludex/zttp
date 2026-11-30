@@ -291,8 +291,8 @@ pub const Writer = struct {
     pub fn sendResponse(self: *Writer, version: []const u8, status: u16, reason: []const u8, hdrs: []const Header, request_method: []const u8) WriteError!void {
         if (self.state != .idle) return error.MessageNotEnded;
         if (responseForbidsTransferEncoding(request_method, status) and hasHeader(hdrs, "transfer-encoding")) return error.InvalidField;
-        // A server must not send Content-Length on a 2xx to CONNECT (RFC 9110 9.3.6).
-        if (status != 101 and responseSwitchesProtocol(request_method, status) and hasHeader(hdrs, "content-length")) {
+        // A response that switches protocols has no body to frame (RFC 9110 8.6, 9.3.6).
+        if (responseSwitchesProtocol(request_method, status) and hasHeader(hdrs, "content-length")) {
             return error.InvalidField;
         }
         try self.writeStatusLine(try normalizeVersion(version), status, reason, hdrs);
@@ -549,11 +549,12 @@ test "responses forbidden to carry Transfer-Encoding reject it before output" {
     }
 }
 
-test "a 2xx to CONNECT rejects Content-Length before output" {
+test "a response that switches protocols rejects Content-Length before output" {
     var wr = Writer.init(t.allocator);
     defer wr.deinit();
     const hdrs = [_]Header{.{ .name = "Content-Length", .value = "0" }};
     try t.expectError(error.InvalidField, wr.sendResponse("1.1", 200, "OK", &hdrs, "CONNECT"));
+    try t.expectError(error.InvalidField, wr.sendResponse("1.1", 101, "Switching Protocols", &hdrs, "GET"));
     try t.expectEqualStrings("", wr.pending());
     try wr.sendResponse("1.1", 407, "Proxy Authentication Required", &hdrs, "CONNECT");
 }
