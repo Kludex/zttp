@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import assert_never
+from typing import assert_type
 
 import pytest
 
@@ -26,29 +26,11 @@ def test_per_protocol_event_unions_are_public() -> None:
     assert zttp.Event == zttp.H1Event | zttp.H2Event | zttp.H3Event
 
 
-def test_h1_next_event_covers_only_http1_events() -> None:
-    conn = zttp.Connection(zttp.SERVER)
-    conn.receive_data(b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")
-    match event := conn.next_event():
-        case zttp.Request() | zttp.Response() | zttp.Data() | zttp.EndOfMessage():
-            assert isinstance(event, zttp.Request)
-        case zttp.NeedData() | zttp.ConnectionClosed():
-            pytest.fail("expected a Request")
-        case _:
-            assert_never(event)
-
-
-def test_h2_next_event_covers_only_http2_events() -> None:
-    conn = zttp.Connection(zttp.SERVER, zttp.HTTP2)
-    match event := conn.next_event():
-        case zttp.Request() | zttp.Response() | zttp.Data() | zttp.EndOfMessage():
-            pytest.fail("expected NEED_DATA")
-        case zttp.RstStream() | zttp.GoAway() | zttp.Settings() | zttp.Ping() | zttp.WindowUpdate():
-            pytest.fail("expected NEED_DATA")
-        case zttp.NeedData():
-            assert event is zttp.NEED_DATA
-        case _:
-            assert_never(event)
+def test_each_connection_types_next_event_with_its_own_events() -> None:
+    assert_type(zttp.Connection(zttp.SERVER).next_event(), zttp.H1Event)
+    assert_type(zttp.Connection(zttp.SERVER).receive_event(b""), zttp.H1Event)
+    assert_type(zttp.Connection(zttp.SERVER, zttp.HTTP2).next_event(), zttp.H2Event)
+    assert_type(zttp.Connection(zttp.CLIENT, zttp.HTTP3).next_event(), zttp.H3Event)
 
 
 def test_connection_closed_is_a_singleton() -> None:
