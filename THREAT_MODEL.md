@@ -279,7 +279,8 @@ them wrong can reintroduce a smuggling or DoS class that the core sidesteps.
    will desynchronize a keep-alive stream.
 4. **`Upgrade` / `CONNECT` / `101`.** A `101`, or a `2xx` to `CONNECT`, switches an
    HTTP/1.1 connection, in both roles. zttp accepts a `101` only for a complete
-   request whose `Upgrade` offer includes every protocol the `101` names, ignores
+   request whose `Upgrade` offer includes every protocol the `101` names (and never
+   pipelines a request that may switch), ignores
    framing headers on a `2xx` to `CONNECT`, refuses to send them on either
    response, and then stops parsing: `next_event()` returns
    `SWITCHED_PROTOCOL`, and `receive_data()`, `start_next_cycle()` and every send

@@ -123,20 +123,26 @@ pub fn upgrade(headers: []const Header) ?[]const u8 {
     return if (has_upgrade_token) upgrade_value else null;
 }
 
-/// Whether a 101's `Upgrade` fields select only protocols from `offered`, the request's `Upgrade` value
-/// (RFC 9110 7.8). A 101 with no `Upgrade` field, or an empty one, selects nothing and fails.
+/// Whether a 101's fields complete the upgrade the request offered (RFC 9110 7.8): `Connection` lists the
+/// `upgrade` option, and its `Upgrade` fields name at least one protocol, all from `offered`, the request's
+/// combined `Upgrade` value. Empty list elements are ignored.
 pub fn selectsOfferedUpgrade(offered: []const u8, headers: []const Header) bool {
     var selected_any = false;
+    var connection_upgrade = false;
     for (headers) |h| {
-        if (!eqIgnoreCase(h.name, "upgrade")) continue;
-        var it = std.mem.splitScalar(u8, h.value, ',');
-        while (it.next()) |raw| {
-            const token = trimOws(raw);
-            if (token.len == 0 or !listContains(offered, token)) return false;
-            selected_any = true;
+        if (eqIgnoreCase(h.name, "connection")) {
+            if (listContains(h.value, "upgrade")) connection_upgrade = true;
+        } else if (eqIgnoreCase(h.name, "upgrade")) {
+            var it = std.mem.splitScalar(u8, h.value, ',');
+            while (it.next()) |raw| {
+                const token = trimOws(raw);
+                if (token.len == 0) continue;
+                if (!listContains(offered, token)) return false;
+                selected_any = true;
+            }
         }
     }
-    return selected_any;
+    return connection_upgrade and selected_any;
 }
 
 /// Whether the request carries `Expect: 100-continue` (RFC 9110 10.1.1). This
@@ -195,16 +201,21 @@ test "upgrade: Connection lists upgrade but no Upgrade header" {
 }
 
 test "selectsOfferedUpgrade: a 101 may only select offered protocols" {
-    const websocket = [_]Header{.{ .name = "Upgrade", .value = "WebSocket" }};
-    const both = [_]Header{.{ .name = "Upgrade", .value = "h2c, websocket" }};
-    const other = [_]Header{.{ .name = "Upgrade", .value = "h2c" }};
-    const empty = [_]Header{.{ .name = "Upgrade", .value = " " }};
+    const option = Header{ .name = "Connection", .value = "Upgrade" };
+    const websocket = [_]Header{ option, .{ .name = "Upgrade", .value = "WebSocket" } };
+    const trailing_comma = [_]Header{ option, .{ .name = "Upgrade", .value = "websocket," } };
+    const both = [_]Header{ option, .{ .name = "Upgrade", .value = "h2c, websocket" } };
+    const other = [_]Header{ option, .{ .name = "Upgrade", .value = "h2c" } };
+    const empty = [_]Header{ option, .{ .name = "Upgrade", .value = " , " } };
+    const no_option = [_]Header{.{ .name = "Upgrade", .value = "websocket" }};
     try std.testing.expect(selectsOfferedUpgrade("websocket", &websocket));
+    try std.testing.expect(selectsOfferedUpgrade("websocket", &trailing_comma));
     try std.testing.expect(selectsOfferedUpgrade("h2c, websocket", &both));
     try std.testing.expect(!selectsOfferedUpgrade("websocket", &both));
     try std.testing.expect(!selectsOfferedUpgrade("websocket", &other));
     try std.testing.expect(!selectsOfferedUpgrade("websocket", &empty));
-    try std.testing.expect(!selectsOfferedUpgrade("websocket", &.{}));
+    try std.testing.expect(!selectsOfferedUpgrade("websocket", &no_option));
+    try std.testing.expect(!selectsOfferedUpgrade("websocket", &.{option}));
     try std.testing.expect(!selectsOfferedUpgrade("", &websocket));
 }
 

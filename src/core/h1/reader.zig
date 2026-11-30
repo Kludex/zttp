@@ -442,7 +442,8 @@ pub const Reader = struct {
             }
             self.head_info = .{
                 .should_close = semantics.shouldClose(rl.http_version),
-                .upgrade = semantics.upgrade(),
+                // A server must ignore Upgrade in an HTTP/1.0 request (RFC 9110 7.8).
+                .upgrade = if (std.mem.eql(u8, rl.http_version, "1.0")) null else semantics.upgrade(),
             };
             self.head_info_pending = true;
             return .{ .request = .{

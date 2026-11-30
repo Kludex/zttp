@@ -193,6 +193,8 @@ def events(conn):
         if event is zttp.NEED_DATA:
             return
         yield event
+        if event is zttp.SWITCHED_PROTOCOL:
+            return
         if isinstance(event, zttp.EndOfMessage) or (isinstance(event, zttp.Request) and event.end_stream):
             return
 ```
@@ -435,7 +437,9 @@ started, the connection can no longer switch.
 
 | Rule | Why |
 | --- | --- |
-| A `101` needs a complete request, and its `Upgrade` header must name only protocols the request offered. The client raises `RemoteProtocolError` otherwise, and the server refuses to send it. | A `101` nobody asked for, one that picks a protocol the client can't speak, or one that arrives mid-body would make the peers disagree about what the bytes mean. |
+| A switch needs a complete request that hasn't been answered yet. A `101` must also carry `Connection: upgrade` and an `Upgrade` header naming only protocols the request offered. The client raises `RemoteProtocolError` otherwise, and the server refuses to send it. | A `101` nobody asked for, one that picks a protocol the client can't speak, or one that arrives mid-body would make the peers disagree about what the bytes mean. |
+| An `Upgrade` offer in an HTTP/1.0 request is ignored, so `upgrade()` returns `None`. | RFC 9110 7.8 requires it: HTTP/1.0 has no `101`. |
+| A `CONNECT` or upgrade request can't be pipelined with other requests. | Whatever follows a switch belongs to the new protocol, so a pipelined request would be sent into the tunnel. |
 | A server can't switch before it has read the whole request. | Unread body bytes would be handed to the new protocol. |
 | A server won't send `Content-Length` or `Transfer-Encoding` on a `101` or a `2xx` to `CONNECT`. | Neither response has a body (RFC 9110 8.6, 9.3.6). |
 | After the switch, `receive_data()`, `start_next_cycle()` and every `send_*` method raise `LocalProtocolError`. | Bytes fed to zttp would be buffered behind a parser that no longer reads them, and HTTP/1.1 output would corrupt the new protocol. |
