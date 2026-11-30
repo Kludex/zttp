@@ -135,7 +135,8 @@ if request.expect_continue:  # the client sent Expect: 100-continue
 ```
 
 `conn.upgrade()` returns the `Upgrade` value only when `Connection` lists the
-`upgrade` token, else `None`. `request.expect_continue` is a per-request flag on
+`upgrade` token, else `None`. To accept it, send a `101` and take the bytes that
+follow with `trailing_data()` (see [Switching protocols](http1.md#switching-protocols)). `request.expect_continue` is a per-request flag on
 the `Request` event.
 
 ## Where to go next

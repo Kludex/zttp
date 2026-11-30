@@ -133,6 +133,9 @@ pub const H1Event = union(enum) {
     end_of_message: EndOfMessage,
     /// The peer closed the connection (half-close on the read side).
     connection_closed,
+    /// The connection switched away from HTTP/1.1 (101, or a 2xx to CONNECT). Every later event is this one;
+    /// the bytes after the head belong to the new protocol.
+    switched_protocol,
     need_data,
 };
 

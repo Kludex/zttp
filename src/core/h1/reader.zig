@@ -94,6 +94,8 @@ const State = enum {
     done,
     /// The peer closed; no more messages.
     closed,
+    /// The connection switched away from HTTP/1.1. Buffered bytes are the new protocol's and are never parsed.
+    switched,
     /// A parse error occurred. The connection is poisoned: every further
     /// nextEvent re-raises rather than resuming, so a desynchronized byte
     /// stream can never be parsed as if it were valid.
@@ -155,6 +157,8 @@ pub const Reader = struct {
     /// One-shot connection semantics for the most recently parsed head.
     head_info: HeadInfo = .{},
     head_info_pending: bool = false,
+    /// Set by a client-side response that switches protocols, so the message ends in `switched`, not `done`.
+    switch_after_message: bool = false,
     eof_seen: bool = false,
     /// The error that poisoned the connection, re-raised on every later call.
     failed_with: ParseError = error.ProtocolError,
@@ -174,9 +178,14 @@ pub const Reader = struct {
     /// Poison the connection with `e`. Feed and parse failures share this
     /// transition so every later operation re-raises the original error.
     fn fail(self: *Reader, e: ParseError) ParseError {
+        self.poison(e);
+        return e;
+    }
+
+    /// Poison the connection with `e`, for an adapter that rejects a head on grounds the reader cannot see.
+    pub fn poison(self: *Reader, e: ParseError) void {
         self.state = .failed;
         self.failed_with = e;
-        return e;
     }
 
     /// Reject and latch input that would push unconsumed bytes past
@@ -233,6 +242,37 @@ pub const Reader = struct {
         self.chunk = .{};
         self.request_method_len = 0;
         self.head_info_pending = false;
+        self.switch_after_message = false;
+    }
+
+    /// Switch the connection away from HTTP/1.1 once the server has sent a response that switches protocols.
+    /// The request must be complete: its bytes are behind the cursor, and everything after it is the new
+    /// protocol's. The client side switches on its own when it parses such a response.
+    pub fn switchProtocol(self: *Reader) error{MessageInProgress}!void {
+        if (!self.messageDone()) return error.MessageInProgress;
+        self.state = .switched;
+    }
+
+    /// Whether the current message has been read in full and surfaced its completion event.
+    pub fn messageDone(self: *const Reader) bool {
+        return self.state == .done;
+    }
+
+    /// Whether the connection switched away from HTTP/1.1.
+    pub fn switched(self: *const Reader) bool {
+        return self.state == .switched;
+    }
+
+    /// Whether a switch is accepted: the connection switched, or a client parsed a response that switches it
+    /// and has yet to surface its EndOfMessage. Nothing more may be written as HTTP/1.1 from that point.
+    pub fn switching(self: *const Reader) bool {
+        return self.state == .switched or self.switch_after_message;
+    }
+
+    /// The bytes received but not yet parsed: after a switch, the new protocol's. The slice borrows the input
+    /// buffer and is valid until the next `feed` or `nextEvent`.
+    pub fn trailingData(self: *const Reader) []const u8 {
+        return self.buf.items[self.consumed..];
     }
 
     /// Consume the connection semantics attached to the head event that was
@@ -308,11 +348,12 @@ pub const Reader = struct {
             .body_chunked => self.readBodyChunked(),
             .body_until_close => self.readBodyUntilClose(),
             .eom_pending => blk: {
-                self.state = .done;
+                self.state = if (self.switch_after_message) .switched else .done;
                 break :blk .{ .end_of_message = .{ .trailers = self.trailers.items } };
             },
             .done => .need_data,
             .closed => .connection_closed,
+            .switched => .switched_protocol,
             .failed => self.failed_with,
         };
     }
@@ -355,9 +396,15 @@ pub const Reader = struct {
             error.BareLf => return error.InvalidLine,
         }).?;
 
+        // A client needs the status before the fields: a 2xx to CONNECT ignores their framing.
+        const status_line = if (self.role == .client) try headers_mod.parseStatusLine(first) else null;
+        const method = self.request_method[0..self.request_method_len];
+        const switches = if (status_line) |st| framing_mod.responseSwitchesProtocol(method, st.status_code) else false;
+        const tunnel = switches and status_line.?.status_code != 101;
+
         self.headers.clearRetainingCapacity();
         self.headers.ensureTotalCapacity(self.gpa, scan.header_count) catch return error.MessageTooLong;
-        var semantics = connection_mod.HeadSemantics{};
+        var semantics = connection_mod.HeadSemantics{ .ignore_framing = tunnel };
         var header_bytes: usize = 0;
         while (sc.line(self.limits.max_line, strict) catch |e| switch (e) {
             error.MessageTooLong => return error.MessageTooLong,
@@ -388,7 +435,8 @@ pub const Reader = struct {
             }
             self.head_info = .{
                 .should_close = semantics.shouldClose(rl.http_version),
-                .upgrade = semantics.upgrade(),
+                // A server must ignore Upgrade in an HTTP/1.0 request (RFC 9110 7.8).
+                .upgrade = if (std.mem.eql(u8, rl.http_version, "1.0")) null else semantics.upgrade(),
             };
             self.head_info_pending = true;
             return .{ .request = .{
@@ -403,7 +451,9 @@ pub const Reader = struct {
             } };
         }
 
-        const st = try headers_mod.parseStatusLine(first);
+        const st = status_line.?;
+        // HTTP/1.0 has no 101 (RFC 9110 7.8).
+        if (st.status_code == 101 and std.mem.eql(u8, st.http_version, "1.0")) return error.ProtocolError;
         if (st.status_code / 100 == 1 and st.status_code != 101) {
             // Informational responses are not the final response to the request:
             // surface the head, then keep reading the final response without
@@ -419,14 +469,16 @@ pub const Reader = struct {
                 .headers = self.headers.items,
             } };
         }
-        const method = self.request_method[0..self.request_method_len];
-        const framing = try semantics.framing.finish(.{
+        const framing: Framing = if (tunnel) .none else try semantics.framing.finish(.{
             .bodyless = framing_mod.responseIsBodyless(method, st.status_code),
             .forbid_transfer_encoding = framing_mod.responseForbidsTransferEncoding(method, st.status_code),
             .until_close_default = true,
         });
+        self.switch_after_message = switches;
         self.enterBody(framing);
-        self.head_info = .{ .should_close = semantics.shouldClose(st.http_version) or framing == .until_close };
+        // A switching response hands the connection over; it is not closed after it.
+        const closes = semantics.shouldClose(st.http_version) or framing == .until_close;
+        self.head_info = .{ .should_close = !switches and closes };
         self.head_info_pending = true;
         return .{ .response = .{
             .status_code = st.status_code,
@@ -559,7 +611,7 @@ fn drainServer(input: []const u8) !struct { ev: std.ArrayList(EvTag), body: std.
     while (true) {
         const e = try r.nextEvent();
         switch (e) {
-            .need_data, .connection_closed => break,
+            .need_data, .connection_closed, .switched_protocol => break,
             .request => try tags.append(t.allocator, .request),
             .response => try tags.append(t.allocator, .response),
             .data => |d| {
@@ -798,7 +850,7 @@ test "client auto-frames 304 response as bodyless" {
 test "client rejects Transfer-Encoding where response semantics forbid it" {
     const cases = .{
         .{ "GET", "HTTP/1.1 204 No Content\r\nTransfer-Encoding: chunked\r\n\r\n" },
-        .{ "CONNECT", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" },
+        .{ "CONNECT", "HTTP/1.1 407 Proxy Authentication Required\r\nTransfer-Encoding: chunked\r\nContent-Length: 3\r\n\r\n" },
     };
     inline for (cases) |case| {
         var r = Reader.init(t.allocator, .client);
@@ -822,6 +874,79 @@ test "client permits chunked metadata on HEAD and 304" {
         try expectTag(.response, try r.nextEvent());
         try expectTag(.end_of_message, try r.nextEvent());
     }
+}
+
+test "client switches to a tunnel after a 2xx to CONNECT and ignores its framing" {
+    var r = Reader.init(t.allocator, .client);
+    defer r.deinit();
+    r.setRequestMethod("CONNECT");
+    try r.feed("HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\nContent-Length: nope\r\n\r\nTUNNEL");
+    try t.expectEqual(@as(u16, 200), (try r.nextEvent()).response.status_code);
+    try t.expect((try r.nextEvent()) == .end_of_message);
+    try t.expect((try r.nextEvent()) == .switched_protocol);
+    try t.expect((try r.nextEvent()) == .switched_protocol);
+    try t.expectEqualStrings("TUNNEL", r.trailingData());
+    try t.expectEqualStrings("TUNNEL", r.trailingData());
+    try t.expectError(error.MessageInProgress, r.reset());
+}
+
+test "client keeps framing a non-2xx response to CONNECT" {
+    var r = Reader.init(t.allocator, .client);
+    defer r.deinit();
+    r.setRequestMethod("CONNECT");
+    try r.feed("HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 3\r\n\r\nabc");
+    try t.expectEqual(@as(u16, 407), (try r.nextEvent()).response.status_code);
+    try t.expectEqualStrings("abc", (try r.nextEvent()).data.data);
+    try t.expect((try r.nextEvent()) == .end_of_message);
+    try t.expect((try r.nextEvent()) == .need_data);
+    try r.reset();
+}
+
+test "client switches protocols after a 101 response" {
+    var r = Reader.init(t.allocator, .client);
+    defer r.deinit();
+    r.setRequestMethod("GET");
+    try r.feed("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n\x81\x05hello");
+    try t.expectEqual(@as(u16, 101), (try r.nextEvent()).response.status_code);
+    try t.expect((try r.nextEvent()) == .end_of_message);
+    try t.expect((try r.nextEvent()) == .switched_protocol);
+    try t.expectEqualStrings("\x81\x05hello", r.trailingData());
+}
+
+test "client does not report a switching response as closing" {
+    var r = Reader.init(t.allocator, .client);
+    defer r.deinit();
+    r.setRequestMethod("CONNECT");
+    try r.feed("HTTP/1.0 200 Connection established\r\nConnection: close\r\n\r\n");
+    _ = try r.nextEvent();
+    try t.expect(!r.takeHeadInfo().should_close);
+}
+
+test "client rejects an HTTP/1.0 101" {
+    var r = Reader.init(t.allocator, .client);
+    defer r.deinit();
+    r.setRequestMethod("GET");
+    try r.feed("HTTP/1.0 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n");
+    try t.expectError(error.ProtocolError, r.nextEvent());
+}
+
+test "server switches protocols once the request is complete" {
+    var r = Reader.init(t.allocator, .server);
+    defer r.deinit();
+    try r.feed("CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\nTUNNEL");
+    try t.expectEqualStrings("CONNECT", (try r.nextEvent()).request.method);
+    try t.expect((try r.nextEvent()) == .need_data);
+    try r.switchProtocol();
+    try t.expect((try r.nextEvent()) == .switched_protocol);
+    try t.expectEqualStrings("TUNNEL", r.trailingData());
+}
+
+test "server cannot switch protocols before the request body is read" {
+    var r = Reader.init(t.allocator, .server);
+    defer r.deinit();
+    try r.feed("GET / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 3\r\n\r\nabc");
+    _ = try r.nextEvent();
+    try t.expectError(error.MessageInProgress, r.switchProtocol());
 }
 
 test "client continues through informational response" {
@@ -1092,7 +1217,7 @@ fn driveReader(input: []const u8) void {
             for (0..input.len + 4) |_| {
                 const ev = r.nextEvent() catch continue :outer;
                 switch (ev) {
-                    .need_data, .connection_closed => break,
+                    .need_data, .connection_closed, .switched_protocol => break,
                     .end_of_message => {
                         r.reset() catch break;
                         break;
