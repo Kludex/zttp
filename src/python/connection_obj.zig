@@ -861,6 +861,8 @@ const H3Engine = struct {
     /// send does not carry its own `now` (the API matches H2's, which has no clock),
     /// so it packetises against the most recent time the caller gave us.
     now: u64 = 0,
+    /// A transient OutOfMemory left queued bytes unpacketised; next_timeout() asks for an immediate retry.
+    retry_flush: bool = false,
 
     fn needsTicketStore(self: *const H3Engine) bool {
         const q = self.qc orelse return self.config != null;
@@ -987,8 +989,8 @@ const H3Engine = struct {
     /// stream the H1/H2 data_to_send returns. The queue is cleared on success.
     fn dataToSend(self: *H3Engine) py.Object {
         const q = self.qc orelse return py.newList(0); // nothing built yet
-        // Best effort: retries a deferred flush, and any lasting failure surfaces from the next receive or timeout.
-        q.flushSend(self.now) catch {};
+        // Best effort: a lasting failure surfaces from the next receive or timeout.
+        self.flushQueued() catch {};
         const flat = q.datagramsToSend();
         const lengths = q.datagramLengths();
         const list = py.newList(@intCast(lengths.len));
@@ -1011,7 +1013,7 @@ const H3Engine = struct {
     /// QUIC datagram so integrators can route migration/path-validation traffic.
     fn dataToSendWithAddresses(self: *H3Engine) py.Object {
         const q = self.qc orelse return py.newList(0);
-        q.flushSend(self.now) catch {}; // best effort, as in dataToSend
+        self.flushQueued() catch {}; // best effort, as in dataToSend
         const result_type = resultType(&outbound_datagram_type, "OutboundDatagram") orelse return null;
         if (!ensureOutboundNames()) return null;
         const flat = q.datagramsToSend();
@@ -1326,17 +1328,27 @@ const H3Engine = struct {
         // budget is spent, so the bytes stay queued and surface on a later flush once
         // a Handshake packet validates the address. Treat it as a deferred no-send.
         // A transient OutOfMemory keeps the bytes queued too; raising it would make the caller replay a done send.
+        self.flushQueued() catch |e| return exceptions.raiseQuic(e);
+        return py.none();
+    }
+
+    fn flushQueued(self: *H3Engine) core.quic.connection.Error!void {
         const q = self.qc.?;
         q.flushSend(self.now) catch |e| switch (e) {
             error.AmplificationLimited => {},
-            error.OutOfMemory => if (q.receive_failure != null) return exceptions.raiseQuic(e),
-            else => return exceptions.raiseQuic(e),
+            error.OutOfMemory => {
+                if (q.receive_failure != null) return e;
+                self.retry_flush = true;
+                return;
+            },
+            else => return e,
         };
-        return py.none();
+        self.retry_flush = false;
     }
 
     fn nextTimeout(self: *H3Engine) py.Object {
         const q = self.qc orelse return py.none();
+        if (self.retry_flush) return c.PyLong_FromUnsignedLongLong(@intCast(self.now));
         return if (q.nextTimeout()) |t| c.PyLong_FromUnsignedLongLong(@intCast(t)) else py.none();
     }
 
@@ -1354,6 +1366,7 @@ const H3Engine = struct {
             error.AmplificationLimited => {},
             else => return exceptions.raiseQuic(e),
         };
+        self.retry_flush = false;
         return py.none();
     }
 
