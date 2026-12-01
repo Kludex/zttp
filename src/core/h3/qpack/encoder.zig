@@ -26,6 +26,14 @@ pub const Error = error{
 
 pub const DecoderProgress = struct { consumed: usize };
 
+/// The encoder state before a field section, so a send that fails can undo it.
+pub const Checkpoint = struct {
+    insert_count: u64,
+    outstanding_len: usize,
+    dynamic_capacity: usize,
+    capacity_sent: bool,
+};
+
 /// Encode a prefix integer (RFC 7541 5.1, shared with HPACK/QPACK). The high
 /// `8 - prefix` bits of the first octet are supplied by the caller in `pattern`.
 fn writeInteger(out: *std.ArrayList(u8), gpa: std.mem.Allocator, value: u64, prefix: u4, pattern: u8) !void {
@@ -204,6 +212,35 @@ pub const Encoder = struct {
             }
         }
         try self.outstanding.append(self.gpa, .{ .stream_id = stream_id, .required_insert_count = ric });
+    }
+
+    pub fn checkpoint(self: *const Encoder) Checkpoint {
+        return .{
+            .insert_count = self.insert_count,
+            .outstanding_len = self.outstanding.items.len,
+            .dynamic_capacity = self.dynamic_capacity,
+            .capacity_sent = self.capacity_sent,
+        };
+    }
+
+    /// Undo everything since `cp`, for a section whose encoder-stream instructions never reached the peer.
+    /// Evictions are kept: they only drop acknowledged, unreferenced entries, which is safe on either side.
+    pub fn rollback(self: *Encoder, cp: Checkpoint) void {
+        while (self.dynamic.items.len > 0 and self.dynamic.items[self.dynamic.items.len - 1].abs >= cp.insert_count) {
+            const e = self.dynamic.pop().?;
+            self.dynamic_size -= e.size;
+            self.gpa.free(e.name);
+            self.gpa.free(e.value);
+        }
+        self.insert_count = cp.insert_count;
+        self.forgetSection(cp);
+        self.dynamic_capacity = cp.dynamic_capacity;
+        self.capacity_sent = cp.capacity_sent;
+    }
+
+    /// Forget the section recorded since `cp`, for one whose instructions were sent but whose HEADERS were not.
+    pub fn forgetSection(self: *Encoder, cp: Checkpoint) void {
+        self.outstanding.shrinkRetainingCapacity(cp.outstanding_len);
     }
 
     fn findDynamic(self: *const Encoder, h: Header) ?u64 {
