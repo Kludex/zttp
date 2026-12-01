@@ -861,6 +861,8 @@ const H3Engine = struct {
     /// send does not carry its own `now` (the API matches H2's, which has no clock),
     /// so it packetises against the most recent time the caller gave us.
     now: u64 = 0,
+    /// A transient OutOfMemory left queued bytes unpacketised; next_timeout() asks for an immediate retry.
+    retry_flush: bool = false,
 
     fn needsTicketStore(self: *const H3Engine) bool {
         const q = self.qc orelse return self.config != null;
@@ -987,6 +989,8 @@ const H3Engine = struct {
     /// stream the H1/H2 data_to_send returns. The queue is cleared on success.
     fn dataToSend(self: *H3Engine) py.Object {
         const q = self.qc orelse return py.newList(0); // nothing built yet
+        // Best effort: a lasting failure surfaces from the next receive or timeout.
+        self.flushQueued() catch {};
         const flat = q.datagramsToSend();
         const lengths = q.datagramLengths();
         const list = py.newList(@intCast(lengths.len));
@@ -1009,6 +1013,7 @@ const H3Engine = struct {
     /// QUIC datagram so integrators can route migration/path-validation traffic.
     fn dataToSendWithAddresses(self: *H3Engine) py.Object {
         const q = self.qc orelse return py.newList(0);
+        self.flushQueued() catch {}; // best effort, as in dataToSend
         const result_type = resultType(&outbound_datagram_type, "OutboundDatagram") orelse return null;
         if (!ensureOutboundNames()) return null;
         const flat = q.datagramsToSend();
@@ -1322,15 +1327,29 @@ const H3Engine = struct {
         // AmplificationLimited is not an error: it means the unvalidated peer's 3x
         // budget is spent, so the bytes stay queued and surface on a later flush once
         // a Handshake packet validates the address. Treat it as a deferred no-send.
-        self.qc.?.flushSend(self.now) catch |e| switch (e) {
-            error.AmplificationLimited => {},
-            else => return exceptions.raiseQuic(e),
-        };
+        // A transient OutOfMemory keeps the bytes queued too; raising it would make the caller replay a done send.
+        self.flushQueued() catch |e| return exceptions.raiseQuic(e);
         return py.none();
+    }
+
+    fn flushQueued(self: *H3Engine) core.quic.connection.Error!void {
+        const q = self.qc.?;
+        q.flushSend(self.now) catch |e| switch (e) {
+            error.AmplificationLimited => {},
+            error.OutOfMemory => {
+                if (q.receive_failure != null) return e;
+                self.retry_flush = true;
+                return;
+            },
+            else => return e,
+        };
+        self.retry_flush = false;
     }
 
     fn nextTimeout(self: *H3Engine) py.Object {
         const q = self.qc orelse return py.none();
+        // A closed connection will never flush again, so its retry is moot.
+        if (self.retry_flush and !q.closed and q.receive_failure == null) return c.PyLong_FromUnsignedLongLong(@intCast(self.now));
         return if (q.nextTimeout()) |t| c.PyLong_FromUnsignedLongLong(@intCast(t)) else py.none();
     }
 
@@ -1343,7 +1362,13 @@ const H3Engine = struct {
         };
         // A PTO requeues STREAM data into the send stream; only flushSend packetises
         // it, so the probe surfaces in the next data_to_send rather than stalling.
-        return self.flush();
+        // Unlike flush(), report OutOfMemory: deferring it would leave the deadline overdue forever.
+        q.flushSend(now) catch |e| switch (e) {
+            error.AmplificationLimited => {},
+            else => return exceptions.raiseQuic(e),
+        };
+        self.retry_flush = false;
+        return py.none();
     }
 
     fn isClosed(self: *const H3Engine) bool {
@@ -1862,6 +1887,13 @@ pub fn makeStream(conn_obj: ?*c.PyObject, stream_id: u64) py.Object {
     self.conn = conn_obj;
     self.stream_id = stream_id;
     return obj;
+}
+
+/// Point a handle from `makeStream`, created before sending, at the stream its request opened.
+fn setStreamId(handle: py.Object, stream_id: u64) py.Object {
+    const self: *StreamObject = @ptrCast(handle.?);
+    self.stream_id = stream_id;
+    return handle;
 }
 
 fn stream_dealloc(self_obj: ?*c.PyObject) callconv(.c) void {
@@ -2982,8 +3014,12 @@ fn send_request(self_obj: ?*c.PyObject, args: ?*c.PyObject) callconv(.c) py.Obje
             // HTTP/2: the version arg is ignored (always "2"); :authority is
             // derived from a host header and :scheme defaults to https. The
             // client originates the stream, so the handle is returned here.
-            const id = e.sendRequestId(mb, tb, &hdrs) orelse return null;
-            return makeStream(self_obj, id);
+            const handle = makeStream(self_obj, 0) orelse return null;
+            const id = e.sendRequestId(mb, tb, &hdrs) orelse {
+                py.decref(handle);
+                return null;
+            };
+            return setStreamId(handle, id);
         },
         .h1 => |*e| {
             const w = e.ensureWriter() orelse return null;
@@ -3022,8 +3058,12 @@ fn send_request(self_obj: ?*c.PyObject, args: ?*c.PyObject) callconv(.c) py.Obje
             return py.none();
         },
         .h3 => |*e| {
-            const id = e.sendRequest(mb, tb, &hdrs) orelse return null;
-            return makeStream(self_obj, id);
+            const handle = makeStream(self_obj, 0) orelse return null;
+            const id = e.sendRequest(mb, tb, &hdrs) orelse {
+                py.decref(handle);
+                return null;
+            };
+            return setStreamId(handle, id);
         },
     }
 }
@@ -3050,8 +3090,12 @@ fn initiate_upgrade_connection(self_obj: ?*c.PyObject, args: ?*c.PyObject, kwds:
     var hdrs = BorrowedHeaders{};
     defer hdrs.deinit();
     if (!hdrs.borrow(hdrs_seq)) return null;
-    if (!e.initiateUpgrade(mb, tb, &hdrs, settings_header)) return null;
-    return makeStream(self_obj, 1);
+    const handle = makeStream(self_obj, 1) orelse return null;
+    if (!e.initiateUpgrade(mb, tb, &hdrs, settings_header)) {
+        py.decref(handle);
+        return null;
+    }
+    return handle;
 }
 
 fn send_response(self_obj: ?*c.PyObject, args: ?*c.PyObject) callconv(.c) py.Object {

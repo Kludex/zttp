@@ -1392,6 +1392,8 @@ pub const Connection = struct {
 
         // Our control stream + SETTINGS must precede any response (RFC 9114 6.2.1).
         try self.initiateControl();
+        // Reserved before encoding, so recording the state after queuing HEADERS cannot fail.
+        self.send_state.ensureUnusedCapacity(self.gpa, 1) catch return error.OutOfMemory;
         var section: std.ArrayList(u8) = .empty;
         defer section.deinit(self.gpa);
         try self.encodeFieldSection(&section, id, all.items);
@@ -1500,6 +1502,8 @@ pub const Connection = struct {
 
         if ((self.send_state.get(id) orelse .idle) != .idle) return error.H3Error;
         try self.initiateControl();
+        // Reserved before encoding, so recording the state after queuing HEADERS cannot fail.
+        self.send_state.ensureUnusedCapacity(self.gpa, 1) catch return error.OutOfMemory;
         try self.encodeFieldSection(&section, id, all.items);
 
         var frame: std.ArrayListUnmanaged(u8) = .empty;
