@@ -1348,7 +1348,8 @@ const H3Engine = struct {
 
     fn nextTimeout(self: *H3Engine) py.Object {
         const q = self.qc orelse return py.none();
-        if (self.retry_flush) return c.PyLong_FromUnsignedLongLong(@intCast(self.now));
+        // A closed connection will never flush again, so its retry is moot.
+        if (self.retry_flush and !q.closed and q.receive_failure == null) return c.PyLong_FromUnsignedLongLong(@intCast(self.now));
         return if (q.nextTimeout()) |t| c.PyLong_FromUnsignedLongLong(@intCast(t)) else py.none();
     }
 
