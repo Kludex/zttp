@@ -1322,9 +1322,7 @@ const H3Engine = struct {
         // AmplificationLimited is not an error: it means the unvalidated peer's 3x
         // budget is spent, so the bytes stay queued and surface on a later flush once
         // a Handshake packet validates the address. Treat it as a deferred no-send.
-        // OutOfMemory also leaves the bytes queued: every caller has already queued
-        // its operation, and raising here would make it retry and send it twice. The
-        // next handle_timeout() flushes again and reports a lasting failure.
+        // OutOfMemory keeps the bytes queued too; raising it would make the caller replay a done send.
         self.qc.?.flushSend(self.now) catch |e| switch (e) {
             error.AmplificationLimited, error.OutOfMemory => {},
             else => return exceptions.raiseQuic(e),
@@ -1346,8 +1344,7 @@ const H3Engine = struct {
         };
         // A PTO requeues STREAM data into the send stream; only flushSend packetises
         // it, so the probe surfaces in the next data_to_send rather than stalling.
-        // Unlike flush(), report OutOfMemory: a timeout can be retried, and deferring it
-        // would keep the deadline overdue without ever sending the probe.
+        // Unlike flush(), report OutOfMemory: deferring it would leave the deadline overdue forever.
         q.flushSend(now) catch |e| switch (e) {
             error.AmplificationLimited => {},
             else => return exceptions.raiseQuic(e),
@@ -1873,8 +1870,7 @@ pub fn makeStream(conn_obj: ?*c.PyObject, stream_id: u64) py.Object {
     return obj;
 }
 
-/// Point a handle from `makeStream` at the stream its request opened. Callers create the handle before sending,
-/// so an allocation failure can never leave a request on the wire without one.
+/// Point a handle from `makeStream`, created before sending, at the stream its request opened.
 fn setStreamId(handle: py.Object, stream_id: u64) py.Object {
     const self: *StreamObject = @ptrCast(handle.?);
     self.stream_id = stream_id;

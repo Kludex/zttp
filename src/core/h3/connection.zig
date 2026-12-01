@@ -1392,6 +1392,8 @@ pub const Connection = struct {
 
         // Our control stream + SETTINGS must precede any response (RFC 9114 6.2.1).
         try self.initiateControl();
+        // Reserved before encoding, so recording the state after queuing HEADERS cannot fail.
+        self.send_state.ensureUnusedCapacity(self.gpa, 1) catch return error.OutOfMemory;
         var section: std.ArrayList(u8) = .empty;
         defer section.deinit(self.gpa);
         try self.encodeFieldSection(&section, id, all.items);
@@ -1406,8 +1408,6 @@ pub const Connection = struct {
         }
         try self.installSendContentLength(id, content_length);
         errdefer self.clearSendBodyAccounting(id);
-        // Reserved before the HEADERS are queued, so recording the state afterwards cannot fail.
-        self.send_state.ensureUnusedCapacity(self.gpa, 1) catch return error.OutOfMemory;
         try self.streamSend(id, frame.items, false);
         try self.setSendState(id, .headers_sent);
     }
@@ -1502,6 +1502,8 @@ pub const Connection = struct {
 
         if ((self.send_state.get(id) orelse .idle) != .idle) return error.H3Error;
         try self.initiateControl();
+        // Reserved before encoding, so recording the state after queuing HEADERS cannot fail.
+        self.send_state.ensureUnusedCapacity(self.gpa, 1) catch return error.OutOfMemory;
         try self.encodeFieldSection(&section, id, all.items);
 
         var frame: std.ArrayListUnmanaged(u8) = .empty;
@@ -1513,9 +1515,6 @@ pub const Connection = struct {
         try self.installSendContentLength(id, content_length);
         errdefer self.clearSendBodyAccounting(id);
         if (end_stream) try self.checkSendContentComplete(id);
-        // Reserved before the HEADERS are queued, so recording the state afterwards cannot fail and a retry
-        // cannot queue a second HEADERS on the same stream.
-        self.send_state.ensureUnusedCapacity(self.gpa, 1) catch return error.OutOfMemory;
         try self.streamSend(id, frame.items, end_stream);
         try self.setSendState(id, if (end_stream) .fin_sent else .headers_sent);
         self.next_request_stream_id = std.math.add(u64, id, 4) catch return error.H3Error;
