@@ -766,18 +766,22 @@ pub const Connection = struct {
         defer out.deinit(self.gpa);
         if (!self.qpack_encoder_sent) {
             out.append(self.gpa, @intFromEnum(h3_stream.UniStreamType.qpack_encoder)) catch return error.OutOfMemory;
-            self.qpack_encoder_sent = true;
         }
         out.appendSlice(self.gpa, payload) catch return error.OutOfMemory;
         try self.streamSend(self.qpackEncoderStreamId(), out.items, false);
+        self.qpack_encoder_sent = true;
     }
 
-    fn encodeFieldSection(self: *Connection, out: *std.ArrayList(u8), stream_id: u64, headers: []const Header) Error!void {
+    /// Encode `headers` for `stream_id`, restoring the QPACK encoder if this fails. The caller forgets the
+    /// returned checkpoint's section if a later step fails before its HEADERS are sent.
+    fn encodeFieldSection(self: *Connection, out: *std.ArrayList(u8), stream_id: u64, headers: []const Header) Error!qpack_enc.Checkpoint {
         var encoder_stream: std.ArrayList(u8) = .empty;
         defer encoder_stream.deinit(self.gpa);
         const settings = self.peer_settings orelse h3_stream.Settings{};
         const section_size = fieldSectionSize(headers) catch return error.H3Error;
         if (section_size > settings.max_field_section_size) return error.H3Error;
+        const cp = self.qpack_enc_state.checkpoint();
+        errdefer self.qpack_enc_state.rollback(cp);
         self.qpack_enc_state.encodeFieldSection(
             out,
             &encoder_stream,
@@ -787,6 +791,7 @@ pub const Connection = struct {
             settings.qpack_blocked_streams,
         ) catch return error.OutOfMemory;
         if (encoder_stream.items.len > 0) try self.sendQpackEncoderInstruction(encoder_stream.items);
+        return cp;
     }
 
     fn sendQpackSectionAcknowledgment(self: *Connection, stream_id: u64) Error!void {
@@ -1396,7 +1401,8 @@ pub const Connection = struct {
         self.send_state.ensureUnusedCapacity(self.gpa, 1) catch return error.OutOfMemory;
         var section: std.ArrayList(u8) = .empty;
         defer section.deinit(self.gpa);
-        try self.encodeFieldSection(&section, id, all.items);
+        const qpack_cp = try self.encodeFieldSection(&section, id, all.items);
+        errdefer self.qpack_enc_state.forgetSection(qpack_cp);
 
         var frame: std.ArrayListUnmanaged(u8) = .empty;
         defer frame.deinit(self.gpa);
@@ -1436,7 +1442,8 @@ pub const Connection = struct {
         try self.initiateControl();
         var section: std.ArrayList(u8) = .empty;
         defer section.deinit(self.gpa);
-        try self.encodeFieldSection(&section, id, all.items);
+        const qpack_cp = try self.encodeFieldSection(&section, id, all.items);
+        errdefer self.qpack_enc_state.forgetSection(qpack_cp);
 
         var frame: std.ArrayListUnmanaged(u8) = .empty;
         defer frame.deinit(self.gpa);
@@ -1504,7 +1511,8 @@ pub const Connection = struct {
         try self.initiateControl();
         // Reserved before encoding, so recording the state after queuing HEADERS cannot fail.
         self.send_state.ensureUnusedCapacity(self.gpa, 1) catch return error.OutOfMemory;
-        try self.encodeFieldSection(&section, id, all.items);
+        const qpack_cp = try self.encodeFieldSection(&section, id, all.items);
+        errdefer self.qpack_enc_state.forgetSection(qpack_cp);
 
         var frame: std.ArrayListUnmanaged(u8) = .empty;
         defer frame.deinit(self.gpa);
@@ -1560,7 +1568,8 @@ pub const Connection = struct {
 
         var section: std.ArrayList(u8) = .empty;
         defer section.deinit(self.gpa);
-        try self.encodeFieldSection(&section, id, trailers);
+        const qpack_cp = try self.encodeFieldSection(&section, id, trailers);
+        errdefer self.qpack_enc_state.forgetSection(qpack_cp);
 
         var frame: std.ArrayListUnmanaged(u8) = .empty;
         defer frame.deinit(self.gpa);
@@ -3131,6 +3140,68 @@ test "HTTP/3 response trailers flow into EndOfMessage" {
     try testing.expectEqual(@as(usize, 1), eom.end_of_message.trailers.len);
     try testing.expectEqualStrings("x-checksum", eom.end_of_message.trailers[0].name);
     try testing.expectEqualStrings("abc", eom.end_of_message.trailers[0].value);
+}
+
+test "a dynamically encoded response can be retried after each allocation failure" {
+    var failures: usize = 0;
+    for (0..64) |fail_index| {
+        var failing = testing.FailingAllocator.init(testing.allocator, .{});
+        const gpa = failing.allocator();
+        const dcid = [_]u8{ 0xb0, 0xb1, 0xb2, 0xb5 };
+        var server_qc = try quic_conn.Connection.init(gpa, .server, &dcid);
+        defer server_qc.deinit();
+        quic_conn.test_support.installAppKeys(&server_qc);
+        var server_h3 = Connection.init(gpa, &server_qc);
+        defer server_h3.deinit();
+        server_h3.peer_settings = .{
+            .qpack_max_table_capacity = 64,
+            .qpack_blocked_streams = 1,
+        };
+
+        failing.fail_index = failing.alloc_index + fail_index;
+        server_h3.sendResponse(0, 200, &.{.{ .name = "x-dyn", .value = "v" }}) catch |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            failing.fail_index = std.math.maxInt(usize);
+            try server_h3.sendResponse(0, 200, &.{.{ .name = "x-dyn", .value = "v" }});
+            failures += 1;
+        };
+        const induced = failing.has_induced_failure;
+        failing.fail_index = std.math.maxInt(usize);
+        try server_h3.endStream(0);
+        try server_qc.flushSend(1000);
+
+        var client_qc = try quic_conn.Connection.init(testing.allocator, .client, &dcid);
+        defer client_qc.deinit();
+        quic_conn.test_support.installAppKeys(&client_qc);
+        try client_qc.sendStreamData(0, &.{}, false);
+        var client_h3 = Connection.init(testing.allocator, &client_qc);
+        defer client_h3.deinit();
+        const buf = server_qc.datagramsToSend();
+        var off: usize = 0;
+        for (server_qc.datagramLengths()) |len| {
+            try client_qc.receiveDatagram(buf[off .. off + len], 2000);
+            off += len;
+        }
+        try client_h3.pump(11);
+        try client_h3.pump(0);
+        const resp = client_h3.nextEvent();
+        try testing.expect(resp == .response);
+        try testing.expectEqualStrings("x-dyn", resp.response.headers[0].name);
+        try testing.expectEqualStrings("v", resp.response.headers[0].value);
+        try testing.expect(client_h3.nextEvent() == .end_of_message);
+
+        try client_qc.flushSend(3000);
+        const ack_buf = client_qc.datagramsToSend();
+        off = 0;
+        for (client_qc.datagramLengths()) |len| {
+            try server_qc.receiveDatagram(ack_buf[off .. off + len], 4000);
+            off += len;
+        }
+        try server_h3.pump(6);
+        try testing.expectEqual(@as(usize, 0), server_h3.qpack_enc_state.outstanding.items.len);
+        if (!induced) break;
+    }
+    try testing.expect(failures >= 4);
 }
 
 test "server dynamically encodes a response header when peer QPACK settings allow it" {
