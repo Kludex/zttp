@@ -1608,14 +1608,15 @@ pub const Connection = struct {
                     b.extra_max_stream_data.items[idx - b.inline_max_stream_data.len];
             }
 
-            fn maybePrependAck(b: *@This(), conn: *Connection, sp: Space, sp_st: *SpaceState, room: usize, ts: u64, fixed_alloc: std.mem.Allocator) void {
+            fn maybePrependAck(b: *@This(), conn: *Connection, sp: Space, sp_st: *SpaceState, room: usize, ts: u64) void {
                 if (b.frames.items.len != 0 or b.ack_included) return;
                 if (!sp_st.ack_pending or sp_st.send_keys == null or sp_st.recv_ranges.isEmpty()) return;
-                var ack_backing: [constants.MIN_INITIAL_DATAGRAM]u8 = undefined;
-                const cap = @min(room, ack_backing.len);
-                var ack_buf = std.ArrayListUnmanaged(u8).initBuffer(ack_backing[0..cap]);
+                var ack_scratch: [constants.MIN_INITIAL_DATAGRAM * 2]u8 = undefined;
+                var ack_fba = std.heap.FixedBufferAllocator.init(&ack_scratch);
+                var ack_buf: std.ArrayListUnmanaged(u8) = .empty;
                 const delay = conn.encodeAckDelay(sp, sp_st, ts);
-                frame.encodeAckRanges(&ack_buf, fixed_alloc, &sp_st.recv_ranges, delay) catch return;
+                frame.encodeAckRanges(&ack_buf, ack_fba.allocator(), &sp_st.recv_ranges, delay) catch return;
+                if (ack_buf.items.len > room or ack_buf.items.len > b.frames.capacity) return;
                 b.frames.appendSliceAssumeCapacity(ack_buf.items);
                 b.ack_included = true;
             }
@@ -1669,11 +1670,11 @@ pub const Connection = struct {
                 b.staged_new_bytes = 0;
             }
 
-            fn appendControlFrame(b: *@This(), conn: *Connection, sp: Space, sp_st: *SpaceState, room: usize, ts: u64, encoded: []const u8, fixed_alloc: std.mem.Allocator) Error!void {
-                b.maybePrependAck(conn, sp, sp_st, room, ts, fixed_alloc);
+            fn appendControlFrame(b: *@This(), conn: *Connection, sp: Space, sp_st: *SpaceState, room: usize, ts: u64, encoded: []const u8) Error!void {
+                b.maybePrependAck(conn, sp, sp_st, room, ts);
                 if (b.frames.items.len > 0 and b.frames.items.len + encoded.len > room) {
                     try b.flush(conn, sp, sp_st, ts);
-                    b.maybePrependAck(conn, sp, sp_st, room, ts, fixed_alloc);
+                    b.maybePrependAck(conn, sp, sp_st, room, ts);
                 }
                 if (b.frames.items.len + encoded.len > b.frames.capacity) return error.ProtocolViolation;
                 b.frames.appendSliceAssumeCapacity(encoded);
@@ -1694,19 +1695,19 @@ pub const Connection = struct {
         if (self.max_data_pending) {
             scratch.clearRetainingCapacity();
             frame.encodeMaxData(&scratch, no_alloc, self.conn_recv_window.grant()) catch return error.ProtocolViolation;
-            try builder.appendControlFrame(self, space, st, packet_room, now, scratch.items, no_alloc);
+            try builder.appendControlFrame(self, space, st, packet_room, now, scratch.items);
             builder.clears_max_data = true;
         }
         if (self.max_streams_bidi_pending) {
             scratch.clearRetainingCapacity();
             frame.encodeMaxStreams(&scratch, no_alloc, true, self.peer_bidi_streams.grant()) catch return error.ProtocolViolation;
-            try builder.appendControlFrame(self, space, st, packet_room, now, scratch.items, no_alloc);
+            try builder.appendControlFrame(self, space, st, packet_room, now, scratch.items);
             builder.clears_max_streams_bidi = true;
         }
         if (self.max_streams_uni_pending) {
             scratch.clearRetainingCapacity();
             frame.encodeMaxStreams(&scratch, no_alloc, false, self.peer_uni_streams.grant()) catch return error.ProtocolViolation;
-            try builder.appendControlFrame(self, space, st, packet_room, now, scratch.items, no_alloc);
+            try builder.appendControlFrame(self, space, st, packet_room, now, scratch.items);
             builder.clears_max_streams_uni = true;
         }
         if (self.max_stream_data_pending.count() > 0) {
@@ -1730,7 +1731,7 @@ pub const Connection = struct {
                 };
                 scratch.clearRetainingCapacity();
                 frame.encodeMaxStreamData(&scratch, no_alloc, id, rw.grant()) catch return error.ProtocolViolation;
-                try builder.appendControlFrame(self, space, st, packet_room, now, scratch.items, no_alloc);
+                try builder.appendControlFrame(self, space, st, packet_room, now, scratch.items);
                 try builder.appendMaxStreamData(self.gpa, id);
             }
         }
@@ -1773,7 +1774,7 @@ pub const Connection = struct {
                 continue; // no data follows a reset
             }
             while (s.pending()) {
-                builder.maybePrependAck(self, space, st, packet_room, now, no_alloc);
+                builder.maybePrependAck(self, space, st, packet_room, now);
                 const probe = s.peek(1) orelse break;
                 const id_len = varint.len(id) catch return error.ProtocolViolation;
                 const off_len: usize = if (probe.offset != 0) varint.len(probe.offset) catch return error.ProtocolViolation else 0;
@@ -1781,7 +1782,7 @@ pub const Connection = struct {
                 const min_needed = if (probe.data.len > 0) max_hdr_len + 1 else max_hdr_len;
                 if (builder.frames.items.len > 0 and builder.frames.items.len + min_needed > packet_room) {
                     try builder.flush(self, space, st, now);
-                    builder.maybePrependAck(self, space, st, packet_room, now, no_alloc);
+                    builder.maybePrependAck(self, space, st, packet_room, now);
                 }
                 const room_left = packet_room -| builder.frames.items.len;
                 const max_data = room_left -| max_hdr_len;
@@ -7867,6 +7868,25 @@ test "delayed ACK waits for 2 packets, piggybacks on data, or fires on max_ack_d
     try conn.receiveDatagram(p6, 70_200);
     try conn.flushSend(70_300);
     try testing.expectEqual(@as(usize, 0), conn.datagramLengths().len);
+
+    // 5. A gapped ACK is still piggybacked onto outgoing STREAM data (1 packet, not 2).
+    try conn.sendStreamData(5, "gap-reply", true);
+    try conn.flushSend(70_400);
+    try testing.expectEqual(@as(usize, 1), conn.datagramLengths().len);
+    try testing.expect(!conn.spaces[@intFromEnum(Space.application)].ack_pending);
+    const gap_piggy = try decodeQueuedAppFrame(&conn, 0);
+    defer gpa.free(gap_piggy.work);
+    defer gpa.free(gap_piggy.plaintext);
+    var gap_rest = gap_piggy.payload;
+    var gap_ack = false;
+    var gap_stream = false;
+    while (gap_rest.len > 0) {
+        const d = try frame.decode(gap_rest);
+        if (d.frame == .ack) gap_ack = true;
+        if (d.frame == .stream) gap_stream = true;
+        gap_rest = gap_rest[d.len..];
+    }
+    try testing.expect(gap_ack and gap_stream);
 }
 
 test "coalesced multi-stream packet tracks loss and ACK for every stream" {
