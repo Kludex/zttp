@@ -1542,6 +1542,10 @@ pub const Connection = struct {
         if (st.send_keys == null and st.zero_rtt_send_keys == null) return; // no application keys yet
         const packet_room = self.framePayloadRoom(space);
 
+        var frame_buf: [constants.MIN_INITIAL_DATAGRAM]u8 = undefined;
+        var no_alloc_fba = std.heap.FixedBufferAllocator.init(&.{});
+        const no_alloc = no_alloc_fba.allocator();
+
         const StagedStream = struct {
             id: u64,
             s: *stream.SendStream,
@@ -1551,42 +1555,80 @@ pub const Connection = struct {
             is_new: bool,
         };
         const PacketBuilder = struct {
-            frames: std.ArrayListUnmanaged(u8) = .empty,
-            streams: std.ArrayListUnmanaged(StagedStream) = .empty,
+            frames: std.ArrayListUnmanaged(u8),
+            inline_streams: [8]StagedStream = undefined,
+            stream_len: usize = 0,
+            extra_streams: std.ArrayListUnmanaged(StagedStream) = .empty,
             ack_included: bool = false,
             ack_eliciting: bool = false,
             clears_max_data: bool = false,
             clears_max_streams_bidi: bool = false,
             clears_max_streams_uni: bool = false,
-            clears_max_stream_data: std.ArrayListUnmanaged(u64) = .empty,
+            inline_max_stream_data: [8]u64 = undefined,
+            max_stream_data_len: usize = 0,
+            extra_max_stream_data: std.ArrayListUnmanaged(u64) = .empty,
             staged_new_bytes: u64 = 0,
 
             fn deinit(b: *@This(), gpa: std.mem.Allocator) void {
-                b.frames.deinit(gpa);
-                b.streams.deinit(gpa);
-                b.clears_max_stream_data.deinit(gpa);
+                b.extra_streams.deinit(gpa);
+                b.extra_max_stream_data.deinit(gpa);
             }
 
-            fn maybePrependAck(b: *@This(), conn: *Connection, sp: Space, sp_st: *SpaceState, room: usize, ts: u64) Error!void {
+            fn appendStream(b: *@This(), gpa: std.mem.Allocator, item: StagedStream) Error!void {
+                if (b.stream_len < b.inline_streams.len) {
+                    b.inline_streams[b.stream_len] = item;
+                    b.stream_len += 1;
+                    return;
+                }
+                b.extra_streams.append(gpa, item) catch return error.OutOfMemory;
+                b.stream_len += 1;
+            }
+
+            fn streamAt(b: *const @This(), idx: usize) StagedStream {
+                return if (idx < b.inline_streams.len)
+                    b.inline_streams[idx]
+                else
+                    b.extra_streams.items[idx - b.inline_streams.len];
+            }
+
+            fn appendMaxStreamData(b: *@This(), gpa: std.mem.Allocator, id: u64) Error!void {
+                if (b.max_stream_data_len < b.inline_max_stream_data.len) {
+                    b.inline_max_stream_data[b.max_stream_data_len] = id;
+                    b.max_stream_data_len += 1;
+                    return;
+                }
+                b.extra_max_stream_data.append(gpa, id) catch return error.OutOfMemory;
+                b.max_stream_data_len += 1;
+            }
+
+            fn maxStreamDataAt(b: *const @This(), idx: usize) u64 {
+                return if (idx < b.inline_max_stream_data.len)
+                    b.inline_max_stream_data[idx]
+                else
+                    b.extra_max_stream_data.items[idx - b.inline_max_stream_data.len];
+            }
+
+            fn maybePrependAck(b: *@This(), conn: *Connection, sp: Space, sp_st: *SpaceState, room: usize, ts: u64, fixed_alloc: std.mem.Allocator) void {
                 if (b.frames.items.len != 0 or b.ack_included) return;
                 if (!sp_st.ack_pending or sp_st.send_keys == null or sp_st.recv_ranges.isEmpty()) return;
-                var ack_buf: std.ArrayListUnmanaged(u8) = .empty;
-                defer ack_buf.deinit(conn.gpa);
+                var ack_backing: [constants.MIN_INITIAL_DATAGRAM]u8 = undefined;
+                const cap = @min(room, ack_backing.len);
+                var ack_buf = std.ArrayListUnmanaged(u8).initBuffer(ack_backing[0..cap]);
                 const delay = conn.encodeAckDelay(sp, sp_st, ts);
-                frame.encodeAckRanges(&ack_buf, conn.gpa, &sp_st.recv_ranges, delay) catch return error.OutOfMemory;
-                if (ack_buf.items.len > room) return;
-                b.frames.appendSlice(conn.gpa, ack_buf.items) catch return error.OutOfMemory;
+                frame.encodeAckRanges(&ack_buf, fixed_alloc, &sp_st.recv_ranges, delay) catch return;
+                b.frames.appendSliceAssumeCapacity(ack_buf.items);
                 b.ack_included = true;
             }
 
             fn flush(b: *@This(), conn: *Connection, sp: Space, sp_st: *SpaceState, ts: u64) Error!void {
                 if (b.frames.items.len == 0) return;
                 if (b.ack_eliciting) {
-                    while (b.frames.items.len < 20) b.frames.append(conn.gpa, 0x00) catch return error.OutOfMemory;
+                    while (b.frames.items.len < 20) b.frames.appendAssumeCapacity(0x00);
                 }
                 var batch: StreamSentBatch = .{};
                 errdefer batch.deinit(conn.gpa);
-                for (b.streams.items) |item| {
+                for (0..b.stream_len) |idx| {
+                    const item = b.streamAt(idx);
                     batch.append(conn.gpa, .{
                         .id = item.id,
                         .offset = item.offset,
@@ -1601,7 +1643,8 @@ pub const Connection = struct {
                 if (batch.len > 0) {
                     sp_st.stream_sent.putAssumeCapacity(pn, batch);
                 }
-                for (b.streams.items) |item| {
+                for (0..b.stream_len) |idx| {
+                    const item = b.streamAt(idx);
                     if (item.is_new and item.len > 0) {
                         conn.conn_send_window.onSent(item.len);
                         conn.send_windows.getPtr(item.id).?.onSent(item.len);
@@ -1612,10 +1655,12 @@ pub const Connection = struct {
                 if (b.clears_max_data) conn.max_data_pending = false;
                 if (b.clears_max_streams_bidi) conn.max_streams_bidi_pending = false;
                 if (b.clears_max_streams_uni) conn.max_streams_uni_pending = false;
-                for (b.clears_max_stream_data.items) |id| _ = conn.max_stream_data_pending.remove(id);
+                for (0..b.max_stream_data_len) |idx| _ = conn.max_stream_data_pending.remove(b.maxStreamDataAt(idx));
                 b.frames.clearRetainingCapacity();
-                b.streams.clearRetainingCapacity();
-                b.clears_max_stream_data.clearRetainingCapacity();
+                b.stream_len = 0;
+                b.extra_streams.clearRetainingCapacity();
+                b.max_stream_data_len = 0;
+                b.extra_max_stream_data.clearRetainingCapacity();
                 b.ack_included = false;
                 b.ack_eliciting = false;
                 b.clears_max_data = false;
@@ -1624,59 +1669,69 @@ pub const Connection = struct {
                 b.staged_new_bytes = 0;
             }
 
-            fn appendControlFrame(b: *@This(), conn: *Connection, sp: Space, sp_st: *SpaceState, room: usize, ts: u64, encoded: []const u8) Error!void {
-                try b.maybePrependAck(conn, sp, sp_st, room, ts);
+            fn appendControlFrame(b: *@This(), conn: *Connection, sp: Space, sp_st: *SpaceState, room: usize, ts: u64, encoded: []const u8, fixed_alloc: std.mem.Allocator) Error!void {
+                b.maybePrependAck(conn, sp, sp_st, room, ts, fixed_alloc);
                 if (b.frames.items.len > 0 and b.frames.items.len + encoded.len > room) {
                     try b.flush(conn, sp, sp_st, ts);
-                    try b.maybePrependAck(conn, sp, sp_st, room, ts);
+                    b.maybePrependAck(conn, sp, sp_st, room, ts, fixed_alloc);
                 }
-                b.frames.appendSlice(conn.gpa, encoded) catch return error.OutOfMemory;
+                if (b.frames.items.len + encoded.len > b.frames.capacity) return error.ProtocolViolation;
+                b.frames.appendSliceAssumeCapacity(encoded);
                 b.ack_eliciting = true;
             }
         };
 
-        var builder: PacketBuilder = .{};
+        var builder: PacketBuilder = .{ .frames = std.ArrayListUnmanaged(u8).initBuffer(&frame_buf) };
         defer builder.deinit(self.gpa);
 
         try self.emitPendingBlockedFrames(space, now);
 
         // Coalesce flow-control credit updates (MAX_DATA, MAX_STREAMS, MAX_STREAM_DATA)
         // with any pending ACK and outgoing STREAM frames.
-        var scratch: std.ArrayListUnmanaged(u8) = .empty;
-        defer scratch.deinit(self.gpa);
+        var scratch_buf: [24]u8 = undefined;
+        var scratch = std.ArrayListUnmanaged(u8).initBuffer(&scratch_buf);
 
         if (self.max_data_pending) {
             scratch.clearRetainingCapacity();
-            frame.encodeMaxData(&scratch, self.gpa, self.conn_recv_window.grant()) catch return error.OutOfMemory;
-            try builder.appendControlFrame(self, space, st, packet_room, now, scratch.items);
+            frame.encodeMaxData(&scratch, no_alloc, self.conn_recv_window.grant()) catch return error.ProtocolViolation;
+            try builder.appendControlFrame(self, space, st, packet_room, now, scratch.items, no_alloc);
             builder.clears_max_data = true;
         }
         if (self.max_streams_bidi_pending) {
             scratch.clearRetainingCapacity();
-            frame.encodeMaxStreams(&scratch, self.gpa, true, self.peer_bidi_streams.grant()) catch return error.OutOfMemory;
-            try builder.appendControlFrame(self, space, st, packet_room, now, scratch.items);
+            frame.encodeMaxStreams(&scratch, no_alloc, true, self.peer_bidi_streams.grant()) catch return error.ProtocolViolation;
+            try builder.appendControlFrame(self, space, st, packet_room, now, scratch.items, no_alloc);
             builder.clears_max_streams_bidi = true;
         }
         if (self.max_streams_uni_pending) {
             scratch.clearRetainingCapacity();
-            frame.encodeMaxStreams(&scratch, self.gpa, false, self.peer_uni_streams.grant()) catch return error.OutOfMemory;
-            try builder.appendControlFrame(self, space, st, packet_room, now, scratch.items);
+            frame.encodeMaxStreams(&scratch, no_alloc, false, self.peer_uni_streams.grant()) catch return error.ProtocolViolation;
+            try builder.appendControlFrame(self, space, st, packet_room, now, scratch.items, no_alloc);
             builder.clears_max_streams_uni = true;
         }
         if (self.max_stream_data_pending.count() > 0) {
-            var ids: std.ArrayListUnmanaged(u64) = .empty;
-            defer ids.deinit(self.gpa);
+            var stack_msd_ids: [16]u64 = undefined;
+            const msd_count = self.max_stream_data_pending.count();
+            const msd_ids = if (msd_count <= stack_msd_ids.len)
+                stack_msd_ids[0..msd_count]
+            else
+                self.gpa.alloc(u64, msd_count) catch return error.OutOfMemory;
+            defer if (msd_count > stack_msd_ids.len) self.gpa.free(msd_ids);
             var pit = self.max_stream_data_pending.keyIterator();
-            while (pit.next()) |id| ids.append(self.gpa, id.*) catch return error.OutOfMemory;
-            for (ids.items) |id| {
+            var msd_n: usize = 0;
+            while (pit.next()) |id| {
+                msd_ids[msd_n] = id.*;
+                msd_n += 1;
+            }
+            for (msd_ids[0..msd_n]) |id| {
                 const rw = self.recv_windows.getPtr(id) orelse {
                     _ = self.max_stream_data_pending.remove(id);
                     continue;
                 };
                 scratch.clearRetainingCapacity();
-                frame.encodeMaxStreamData(&scratch, self.gpa, id, rw.grant()) catch return error.OutOfMemory;
-                try builder.appendControlFrame(self, space, st, packet_room, now, scratch.items);
-                builder.clears_max_stream_data.append(self.gpa, id) catch return error.OutOfMemory;
+                frame.encodeMaxStreamData(&scratch, no_alloc, id, rw.grant()) catch return error.ProtocolViolation;
+                try builder.appendControlFrame(self, space, st, packet_room, now, scratch.items, no_alloc);
+                try builder.appendMaxStreamData(self.gpa, id);
             }
         }
 
@@ -1718,7 +1773,7 @@ pub const Connection = struct {
                 continue; // no data follows a reset
             }
             while (s.pending()) {
-                try builder.maybePrependAck(self, space, st, packet_room, now);
+                builder.maybePrependAck(self, space, st, packet_room, now, no_alloc);
                 const probe = s.peek(1) orelse break;
                 const id_len = varint.len(id) catch return error.ProtocolViolation;
                 const off_len: usize = if (probe.offset != 0) varint.len(probe.offset) catch return error.ProtocolViolation else 0;
@@ -1726,7 +1781,7 @@ pub const Connection = struct {
                 const min_needed = if (probe.data.len > 0) max_hdr_len + 1 else max_hdr_len;
                 if (builder.frames.items.len > 0 and builder.frames.items.len + min_needed > packet_room) {
                     try builder.flush(self, space, st, now);
-                    try builder.maybePrependAck(self, space, st, packet_room, now);
+                    builder.maybePrependAck(self, space, st, packet_room, now, no_alloc);
                 }
                 const room_left = packet_room -| builder.frames.items.len;
                 const max_data = room_left -| max_hdr_len;
@@ -1745,15 +1800,15 @@ pub const Connection = struct {
                 }
                 if (chunk.data.len == 0 and !chunk.fin) break;
 
-                frame.encodeStream(&builder.frames, self.gpa, id, chunk.offset, chunk.data, chunk.fin) catch return error.OutOfMemory;
-                builder.streams.append(self.gpa, .{
+                frame.encodeStream(&builder.frames, no_alloc, id, chunk.offset, chunk.data, chunk.fin) catch return error.ProtocolViolation;
+                try builder.appendStream(self.gpa, .{
                     .id = id,
                     .s = s,
                     .offset = chunk.offset,
                     .len = chunk.data.len,
                     .fin = chunk.fin,
                     .is_new = is_new,
-                }) catch return error.OutOfMemory;
+                });
                 builder.ack_eliciting = true;
                 if (is_new) builder.staged_new_bytes += chunk.data.len;
 
