@@ -25,6 +25,8 @@ pub const WriteError = error{
     LocalProtocol,
     /// A header name/value contained a forbidden byte (CR/LF/NUL or uppercase).
     InvalidField,
+    /// A request with `end_stream` set carried a malformed or nonzero content-length.
+    InvalidContentLength,
     OutOfMemory,
 };
 
@@ -116,6 +118,9 @@ pub const Writer = struct {
     /// Serialize a request head (client role). The pseudo-headers are emitted
     /// first, in the canonical order, then the regular headers. Allocates a new
     /// odd stream id and returns it. `end_stream` marks a bodyless request.
+    /// Serialize a request head (client role), allocating and returning the next
+    /// odd client stream id. Rejects malformed or nonzero `content-length` when
+    /// `end_stream` is true.
     pub fn sendRequest(self: *Writer, method: []const u8, target: []const u8, scheme: []const u8, authority: []const u8, headers: []const Header, end_stream: bool) WriteError!u32 {
         if (self.role != .client) return error.LocalProtocol; // only a client opens request streams
         const id = self.next_local_id;
@@ -125,8 +130,8 @@ pub const Writer = struct {
         if (end_stream) {
             for (headers) |h| {
                 if (std.mem.eql(u8, h.name, "content-length")) {
-                    const cl = ascii.parseDecimal(u64, h.value) orelse return error.InvalidField;
-                    if (cl != 0) return error.LocalProtocol;
+                    const cl = ascii.parseDecimal(u64, h.value) orelse return error.InvalidContentLength;
+                    if (cl != 0) return error.InvalidContentLength;
                 }
             }
         }

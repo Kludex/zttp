@@ -3052,6 +3052,7 @@ fn h2RaiseWrite(e: core.h2.writer.WriteError) py.Object {
         error.OutOfMemory => c.PyErr_NoMemory(),
         error.LocalProtocol => py.raise(local, "invalid HTTP/2 send: a pseudo-header order, status, or stream id was rejected"),
         error.InvalidField => py.raise(local, "invalid field: a header name/value contained CR/LF/NUL or an uppercase byte"),
+        error.InvalidContentLength => py.raise(local, "invalid content-length header for end_stream=True"),
     };
 }
 

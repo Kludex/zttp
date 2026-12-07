@@ -1382,11 +1382,19 @@ def test_h2_send_request_end_stream_and_mixed_case_headers() -> None:
     assert req.end_stream is True
     assert (b"user-agent", b"httpx2/1.0") in req.headers
 
-    with pytest.raises(zttp.LocalProtocolError):
+    with pytest.raises(zttp.LocalProtocolError, match="content-length"):
         client.send_request(
             b"POST",
             b"/bad",
             b"2",
             [(b"host", b"example.com"), (b"content-length", b"5")],
+            end_stream=True,
+        )
+    with pytest.raises(zttp.LocalProtocolError, match="content-length"):
+        client.send_request(
+            b"POST",
+            b"/bad-cl",
+            b"2",
+            [(b"host", b"example.com"), (b"content-length", b"abc")],
             end_stream=True,
         )
