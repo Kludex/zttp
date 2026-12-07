@@ -142,10 +142,10 @@ pub const Server = struct {
     fn selectPsk(self: *Server, ch: client_hello.ClientHello) Error!?flight.SelectedPsk {
         const offered = ch.offered_psks orelse return null;
         if (self.config.resumption) |credential| {
-            if (try selectCredential(offered, ch.raw, credential, self.config.now_ms, ch.early_data_offered, false)) |selected| return selected;
+            if (try selectCredential(offered, ch.raw, credential, self.config.now_ms, ch.early_data_offered, false, self.config.early_data_h3_settings)) |selected| return selected;
         }
         for (self.config.resumption_store) |*credential| {
-            if (try selectCredential(offered, ch.raw, credential.*, self.config.now_ms, ch.early_data_offered, true)) |selected| {
+            if (try selectCredential(offered, ch.raw, credential.*, self.config.now_ms, ch.early_data_offered, true, self.config.early_data_h3_settings)) |selected| {
                 if (selected.accept_early_data) credential.early_data_used = true;
                 return selected;
             }
@@ -153,7 +153,7 @@ pub const Server = struct {
         return null;
     }
 
-    fn selectCredential(offered: client_hello.OfferedPsks, raw_client_hello: []const u8, credential: flight.ResumptionCredential, now_ms: u64, early_data_offered: bool, from_store: bool) Error!?flight.SelectedPsk {
+    fn selectCredential(offered: client_hello.OfferedPsks, raw_client_hello: []const u8, credential: flight.ResumptionCredential, now_ms: u64, early_data_offered: bool, from_store: bool, current_h3: ?flight.EarlyDataH3Settings) Error!?flight.SelectedPsk {
         const found = (offered.findIdentity(credential.identity) catch return error.BadPskBinder) orelse return null;
         if (!ticketAgeValid(found.obfuscated_ticket_age, credential, now_ms)) return null;
         const valid = offered.verifyBinder(credential.identity, credential.psk, raw_client_hello) catch return error.BadPskBinder;
@@ -162,15 +162,30 @@ pub const Server = struct {
         return .{
             .index = @intCast(found.index),
             .psk = credential.psk,
-            .accept_early_data = earlyDataAllowed(found.index, early_data_offered, credential, from_store),
+            .accept_early_data = earlyDataAllowed(found.index, early_data_offered, credential, from_store, current_h3),
         };
     }
 
-    fn earlyDataAllowed(index: usize, early_data_offered: bool, credential: flight.ResumptionCredential, from_store: bool) bool {
+    fn earlyDataAllowed(index: usize, early_data_offered: bool, credential: flight.ResumptionCredential, from_store: bool, current_h3: ?flight.EarlyDataH3Settings) bool {
         if (!early_data_offered or index != 0) return false;
         if (!from_store) return false;
         const max = credential.max_early_data_size orelse return false;
-        return max > 0 and !credential.early_data_used;
+        if (max == 0 or credential.early_data_used) return false;
+        if (credential.early_data_h3_settings) |remembered| {
+            if (current_h3) |current| {
+                // RFC 9204 3.2.3: a nonzero remembered QPACK table capacity must match on accepted 0-RTT.
+                if (remembered.qpack_max_table_capacity != 0 and
+                    remembered.qpack_max_table_capacity != current.qpack_max_table_capacity)
+                {
+                    return false;
+                }
+                // RFC 9114 7.2.4.2: server must not reduce remembered blocked streams on accepted 0-RTT.
+                if (current.qpack_blocked_streams < remembered.qpack_blocked_streams) {
+                    return false;
+                }
+            }
+        }
+        return true;
     }
 
     fn ticketAgeValid(obfuscated_ticket_age: u32, credential: flight.ResumptionCredential, now_ms: u64) bool {
@@ -687,4 +702,22 @@ fn buildClientHelloImpl(out: *std.ArrayListUnmanaged(u8), gpa: std.mem.Allocator
     try w.close(qtp);
     try w.close(exts);
     try w.close(msg);
+}
+
+test "earlyDataAllowed rejects incompatible remembered QPACK settings" {
+    const base = flight.ResumptionCredential{
+        .identity = "t",
+        .psk = [_]u8{0x11} ** 32,
+        .max_early_data_size = 4096,
+        .early_data_h3_settings = .{ .qpack_max_table_capacity = 4096, .qpack_blocked_streams = 16 },
+    };
+    try testing.expect(Server.earlyDataAllowed(0, true, base, true, .{ .qpack_max_table_capacity = 4096, .qpack_blocked_streams = 16 }));
+    try testing.expect(Server.earlyDataAllowed(0, true, base, true, .{ .qpack_max_table_capacity = 4096, .qpack_blocked_streams = 32 }));
+    try testing.expect(!Server.earlyDataAllowed(0, true, base, true, .{ .qpack_max_table_capacity = 0, .qpack_blocked_streams = 16 }));
+    try testing.expect(!Server.earlyDataAllowed(0, true, base, true, .{ .qpack_max_table_capacity = 8192, .qpack_blocked_streams = 16 }));
+    try testing.expect(!Server.earlyDataAllowed(0, true, base, true, .{ .qpack_max_table_capacity = 4096, .qpack_blocked_streams = 8 }));
+
+    var zero_cap = base;
+    zero_cap.early_data_h3_settings = .{ .qpack_max_table_capacity = 0, .qpack_blocked_streams = 0 };
+    try testing.expect(Server.earlyDataAllowed(0, true, zero_cap, true, .{ .qpack_max_table_capacity = 4096, .qpack_blocked_streams = 16 }));
 }

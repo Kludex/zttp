@@ -29,6 +29,11 @@ pub const SelectedPsk = struct {
     accept_early_data: bool = true,
 };
 
+pub const EarlyDataH3Settings = struct {
+    qpack_max_table_capacity: u64,
+    qpack_blocked_streams: u64,
+};
+
 pub const ResumptionCredential = struct {
     identity: []const u8,
     psk: [schedule.SECRET_LEN]u8,
@@ -37,6 +42,7 @@ pub const ResumptionCredential = struct {
     issued_at_ms: ?u64 = null,
     max_early_data_size: ?u32 = null,
     early_data_used: bool = false,
+    early_data_h3_settings: ?EarlyDataH3Settings = null,
 };
 
 /// Integrator config the crypto core does not supply: the ServerHello randomness,
@@ -55,6 +61,7 @@ pub const Config = struct {
     resumption: ?ResumptionCredential = null,
     resumption_store: []ResumptionCredential = &.{},
     now_ms: u64 = 0,
+    early_data_h3_settings: ?EarlyDataH3Settings = null,
 };
 
 /// What the driver installs after the flight is built.

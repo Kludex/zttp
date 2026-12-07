@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import dataclasses
+import enum
 import pickle
 
 import pytest
@@ -2118,6 +2119,61 @@ def test_http3_qpack_settings_options_and_validation() -> None:
     with pytest.raises(ValueError, match="qpack_max_table_capacity"):
         zttp.Connection(zttp.CLIENT, protocol=zttp.HTTP3, qpack_max_table_capacity=True, **CLIENT_CONFIG)
     with pytest.raises(ValueError, match="qpack_max_table_capacity"):
+        zttp.Connection(zttp.CLIENT, protocol=zttp.HTTP3, qpack_max_table_capacity="bad", **CLIENT_CONFIG)  # ty: ignore[invalid-argument-type]
+    with pytest.raises(ValueError, match="qpack_max_table_capacity"):
         zttp.Connection(zttp.CLIENT, protocol=zttp.HTTP3, qpack_max_table_capacity=1 << 62, **CLIENT_CONFIG)
     with pytest.raises(ValueError, match="qpack_blocked_streams"):
         zttp.Connection(zttp.SERVER, protocol=zttp.HTTP3, qpack_blocked_streams=-1, **SERVER_CONFIG)
+
+    class _QpackCap(enum.IntEnum):
+        SMALL = 512
+
+    enum_client = zttp.Connection(
+        zttp.CLIENT,
+        protocol=zttp.HTTP3,
+        qpack_max_table_capacity=_QpackCap.SMALL,
+        **CLIENT_CONFIG,
+    )
+    assert isinstance(enum_client, zttp.H3Connection)
+
+
+def test_http3_zero_rtt_rejected_when_server_changes_qpack_capacity() -> None:
+    first_client = make_client()
+    first_server = zttp.Connection(
+        zttp.SERVER,
+        protocol=zttp.HTTP3,
+        qpack_max_table_capacity=4096,
+        **SERVER_CONFIG,
+    )
+    assert transfer(first_client, first_server, 1000)
+    assert transfer(first_server, first_client, 2000)
+    assert transfer(first_client, first_server, 3000)
+    assert transfer(first_server, first_client, 4000)
+
+    issued_psk = first_server.send_session_ticket(b"qpack-mismatch-ticket", 7200, 0x11223344, b"\x01", b"", 4096)
+    assert issued_psk is not None
+    assert transfer(first_server, first_client, 5000)
+    ticket = first_client.session_tickets()[0]
+    assert ticket.psk == issued_psk
+
+    client_config: ResumedClientConfig = CLIENT_CONFIG.copy()
+    client_config.update(
+        {
+            "connection_id": b"\x11\x22\x33\x99",
+            "resumption": zttp.SessionResumption(identity=ticket.ticket, psk=ticket.psk),
+            "obfuscated_ticket_age": (ticket.age_add + 5) & 0xFFFFFFFF,
+            "early_data": True,
+            "remembered_transport_params": SERVER_TRANSPORT_PARAMS,
+        }
+    )
+    resumed_client = zttp.Connection(zttp.CLIENT, protocol=zttp.HTTP3, **client_config)
+    resumed_server = zttp.Connection(
+        zttp.SERVER,
+        protocol=zttp.HTTP3,
+        qpack_max_table_capacity=0,
+        **SERVER_CONFIG,
+    )
+    resumed_client.send_request(b"GET", b"/early-qpack", b"3", [(b"host", b"example.test")]).end_message()
+    assert transfer(resumed_client, resumed_server, 10_000)
+    # 0-RTT early data was rejected because server changed QPACK capacity from 4096 -> 0.
+    assert not any(isinstance(e, zttp.Request) for e in drain_events(resumed_server))

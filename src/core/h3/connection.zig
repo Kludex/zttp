@@ -867,16 +867,43 @@ pub const Connection = struct {
     }
 
     fn resumeBlockedStreams(self: *Connection) Error!void {
-        var ids: std.ArrayListUnmanaged(u64) = .empty;
-        defer ids.deinit(self.gpa);
-        var it = self.streams.iterator();
-        while (it.next()) |e| {
-            if (e.value_ptr.blocked_headers == null) continue;
-            ids.append(self.gpa, e.key_ptr.*) catch return error.OutOfMemory;
-        }
-        for (ids.items) |id| {
-            const resumed = try self.resumeBlockedStream(id);
-            if (resumed) try self.pump(id);
+        // Walk blocked stream IDs in strictly ascending batches of 64 using stack
+        // storage so resumption never fails with OutOfMemory after QPACK inserts
+        // were applied, while still covering qpack_blocked_streams > 64.
+        var min_id: u64 = 0;
+        while (true) {
+            var ids: [64]u64 = undefined;
+            var n: usize = 0;
+            var max_in_batch: u64 = 0;
+            var it = self.streams.iterator();
+            while (it.next()) |e| {
+                if (e.value_ptr.blocked_headers == null) continue;
+                const id = e.key_ptr.*;
+                if (id < min_id) continue;
+                if (n < ids.len) {
+                    ids[n] = id;
+                    n += 1;
+                    if (id > max_in_batch) max_in_batch = id;
+                } else if (id < max_in_batch) {
+                    var max_idx: usize = 0;
+                    for (ids[1..], 1..) |v, idx| {
+                        if (v > ids[max_idx]) max_idx = idx;
+                    }
+                    ids[max_idx] = id;
+                    max_in_batch = ids[0];
+                    for (ids[1..]) |v| {
+                        if (v > max_in_batch) max_in_batch = v;
+                    }
+                }
+            }
+            if (n == 0) break;
+            std.mem.sort(u64, ids[0..n], {}, std.sort.asc(u64));
+            for (ids[0..n]) |id| {
+                const resumed = try self.resumeBlockedStream(id);
+                if (resumed) try self.pump(id);
+            }
+            if (n < ids.len) break;
+            min_id = std.math.add(u64, ids[n - 1], 1) catch break;
         }
     }
 
