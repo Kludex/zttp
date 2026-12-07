@@ -288,10 +288,11 @@ pub const SendStream = struct {
         return self.base_offset + self.buf.items.len - self.buf_head;
     }
 
-    /// Every written byte and the stream's FIN (or its RESET_STREAM) have been
-    /// acknowledged, so nothing remains to send or retransmit and the stream can be
-    /// dropped. An un-finished stream stays alive so later writes continue from its
-    /// offset instead of restarting at 0.
+    /// A normal stream is fully acknowledged once every written byte and its FIN
+    /// are acknowledged; a reset stream is fully acknowledged once its RESET_STREAM
+    /// is acknowledged (unsent data is abandoned). In either case nothing remains to
+    /// send or retransmit and the stream can be dropped. An un-finished stream stays
+    /// alive so later writes continue from its offset instead of restarting at 0.
     pub fn fullyAcked(self: *const SendStream) bool {
         if (self.reset_code != null) return self.reset_acked;
         return self.fin and self.fin_acked and self.buf.items.len == self.buf_head;
@@ -805,4 +806,14 @@ test "SendStream.fullyAcked stays false until FIN or reset is acked" {
     try std.testing.expect(!s.fullyAcked());
     try s.onAck(5, 5, true);
     try std.testing.expect(s.fullyAcked());
+
+    var reset_stream = SendStream.init(gpa);
+    defer reset_stream.deinit();
+    try reset_stream.write("pending", false);
+    reset_stream.reset(0x10c);
+    try std.testing.expect(!reset_stream.fullyAcked());
+    reset_stream.onResetSent();
+    try std.testing.expect(!reset_stream.fullyAcked());
+    reset_stream.onResetAck();
+    try std.testing.expect(reset_stream.fullyAcked());
 }

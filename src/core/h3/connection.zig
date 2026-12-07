@@ -867,16 +867,14 @@ pub const Connection = struct {
     }
 
     fn resumeBlockedStreams(self: *Connection) Error!void {
-        var ids: [64]u64 = undefined;
-        var n: usize = 0;
+        var ids: std.ArrayListUnmanaged(u64) = .empty;
+        defer ids.deinit(self.gpa);
         var it = self.streams.iterator();
         while (it.next()) |e| {
             if (e.value_ptr.blocked_headers == null) continue;
-            if (n == ids.len) break;
-            ids[n] = e.key_ptr.*;
-            n += 1;
+            ids.append(self.gpa, e.key_ptr.*) catch return error.OutOfMemory;
         }
-        for (ids[0..n]) |id| {
+        for (ids.items) |id| {
             const resumed = try self.resumeBlockedStream(id);
             if (resumed) try self.pump(id);
         }
