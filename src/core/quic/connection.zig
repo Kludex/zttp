@@ -120,10 +120,15 @@ const SpaceState = struct {
     /// retain/peek/commit/onAck/onLost machinery; CRYPTO never sets the FIN.
     crypto_send: stream.SendStream,
     ack_pending: bool = false,
-    /// The STREAM range each in-flight packet carried (pn -> {id,offset,len,fin}),
-    /// so a lost packet's data can be re-queued and an acked packet's data freed.
-    /// Only the Application space carries STREAM frames, but the field is uniform.
-    stream_sent: std.AutoHashMapUnmanaged(u64, StreamSent) = .empty,
+    ack_immediate: bool = false,
+    ack_eliciting_since_ack: u32 = 0,
+    ack_deadline: ?u64 = null,
+    largest_recv_time: u64 = 0,
+    /// The STREAM ranges each in-flight packet carried (pn -> batch of
+    /// {id,offset,len,fin}), so a lost packet's data can be re-queued and an acked
+    /// packet's data freed. Only the Application space carries STREAM frames, but
+    /// the field is uniform.
+    stream_sent: std.AutoHashMapUnmanaged(u64, StreamSentBatch) = .empty,
     /// The CRYPTO byte range each in-flight packet carried (pn -> {offset,len}), the
     /// CRYPTO counterpart of stream_sent for ack/loss routing.
     crypto_sent: std.AutoHashMapUnmanaged(u64, CryptoSent) = .empty,
@@ -147,6 +152,8 @@ const SpaceState = struct {
         self.rec.deinit(gpa);
         self.crypto.deinit();
         self.crypto_send.deinit();
+        var sit = self.stream_sent.valueIterator();
+        while (sit.next()) |batch| batch.deinit(gpa);
         self.stream_sent.deinit(gpa);
         self.crypto_sent.deinit(gpa);
         self.reset_sent.deinit(gpa);
@@ -157,6 +164,33 @@ const SpaceState = struct {
 /// The STREAM frame one sent packet carried, kept so loss recovery can map a lost
 /// or acked packet number back to the stream bytes it was responsible for.
 const StreamSent = struct { id: u64, offset: u64, len: u64, fin: bool };
+
+/// Multiple STREAM frames coalesced into a single sent packet. Keeps up to 4
+/// entries inline (zero heap allocations for the common case) and spills to a
+/// list only when a single packet packs more than 4 tiny STREAM frames.
+const StreamSentBatch = struct {
+    inline_items: [4]StreamSent = undefined,
+    len: usize = 0,
+    extra: std.ArrayListUnmanaged(StreamSent) = .empty,
+
+    fn append(self: *StreamSentBatch, gpa: std.mem.Allocator, item: StreamSent) error{OutOfMemory}!void {
+        if (self.len < self.inline_items.len) {
+            self.inline_items[self.len] = item;
+            self.len += 1;
+            return;
+        }
+        try self.extra.append(gpa, item);
+        self.len += 1;
+    }
+
+    fn at(self: *const StreamSentBatch, i: usize) StreamSent {
+        return if (i < self.inline_items.len) self.inline_items[i] else self.extra.items[i - self.inline_items.len];
+    }
+
+    fn deinit(self: *StreamSentBatch, gpa: std.mem.Allocator) void {
+        self.extra.deinit(gpa);
+    }
+};
 
 /// The CRYPTO byte range one sent packet carried, so loss recovery can map a lost or
 /// acked packet number back to the handshake bytes it was responsible for.
@@ -1465,10 +1499,36 @@ pub const Connection = struct {
         }
     }
 
-    /// Packetize queued stream data into Application (1-RTT) datagrams, one STREAM
-    /// frame per packet. STREAM is legal only in the Application space (RFC 9000
-    /// 12.4), so nothing flows until the handshake installs the 1-RTT send keys -
-    /// the structural fix for shipping STREAM data in Initial packets.
+    fn clearAckPending(st: *SpaceState) void {
+        st.ack_pending = false;
+        st.ack_immediate = false;
+        st.ack_eliciting_since_ack = 0;
+        st.ack_deadline = null;
+    }
+
+    fn localAckDelayUs(self: *const Connection) u64 {
+        return self.local_tp.max_ack_delay_ms * std.time.us_per_ms;
+    }
+
+    fn encodeAckDelay(self: *const Connection, space: Space, st: *const SpaceState, now: u64) u64 {
+        if (space != .application) return 0;
+        const elapsed = now -| st.largest_recv_time;
+        const exp: u6 = @intCast(@min(self.local_tp.ack_delay_exponent, 20));
+        return elapsed >> exp;
+    }
+
+    fn ackDue(st: *const SpaceState, now: u64) bool {
+        if (!st.ack_pending or st.send_keys == null or st.recv_ranges.isEmpty()) return false;
+        if (st.ack_immediate or st.ack_eliciting_since_ack >= 2) return true;
+        if (st.ack_deadline) |d| return now >= d;
+        return false;
+    }
+
+    /// Packetize queued control, flow-control, and stream frames into Application
+    /// (1-RTT / 0-RTT) datagrams, coalescing ACK, MAX_DATA, MAX_STREAMS,
+    /// MAX_STREAM_DATA, and multiple STREAM frames into each datagram up to the
+    /// payload budget. STREAM is legal only in the Application space (RFC 9000
+    /// 12.4), so nothing flows until application keys exist.
     ///
     /// Each sent range is recorded per packet (stream_sent) and retained in the
     /// SendStream until acked, so a lost packet is retransmitted. ACK-based loss
@@ -1480,36 +1540,129 @@ pub const Connection = struct {
         const space = Space.application;
         const st = &self.spaces[@intFromEnum(space)];
         if (st.send_keys == null and st.zero_rtt_send_keys == null) return; // no application keys yet
-        if (st.ack_pending and st.send_keys != null) try self.sendAck(space, now);
-        try self.emitPendingBlockedFrames(space, now);
-        // Advertise a raised connection flow-control limit if one is pending, so the
-        // peer is not stalled at its old MAX_DATA grant (RFC 9000 4.1).
-        if (self.max_data_pending) {
-            var mf: std.ArrayListUnmanaged(u8) = .empty;
-            defer mf.deinit(self.gpa);
-            frame.encodeMaxData(&mf, self.gpa, self.conn_recv_window.grant()) catch return error.OutOfMemory;
-            while (mf.items.len < 20) mf.append(self.gpa, 0x00) catch return error.OutOfMemory; // PADDING for HP
-            _ = try self.buildPacket(space, mf.items, true, now);
-            self.max_data_pending = false;
-        }
+        const packet_room = self.framePayloadRoom(space);
 
+        const StagedStream = struct {
+            id: u64,
+            s: *stream.SendStream,
+            offset: u64,
+            len: u64,
+            fin: bool,
+            is_new: bool,
+        };
+        const PacketBuilder = struct {
+            frames: std.ArrayListUnmanaged(u8) = .empty,
+            streams: std.ArrayListUnmanaged(StagedStream) = .empty,
+            ack_included: bool = false,
+            ack_eliciting: bool = false,
+            clears_max_data: bool = false,
+            clears_max_streams_bidi: bool = false,
+            clears_max_streams_uni: bool = false,
+            clears_max_stream_data: std.ArrayListUnmanaged(u64) = .empty,
+            staged_new_bytes: u64 = 0,
+
+            fn deinit(b: *@This(), gpa: std.mem.Allocator) void {
+                b.frames.deinit(gpa);
+                b.streams.deinit(gpa);
+                b.clears_max_stream_data.deinit(gpa);
+            }
+
+            fn maybePrependAck(b: *@This(), conn: *Connection, sp: Space, sp_st: *SpaceState, room: usize, ts: u64) Error!void {
+                if (b.frames.items.len != 0 or b.ack_included) return;
+                if (!sp_st.ack_pending or sp_st.send_keys == null or sp_st.recv_ranges.isEmpty()) return;
+                var ack_buf: std.ArrayListUnmanaged(u8) = .empty;
+                defer ack_buf.deinit(conn.gpa);
+                const delay = conn.encodeAckDelay(sp, sp_st, ts);
+                frame.encodeAckRanges(&ack_buf, conn.gpa, &sp_st.recv_ranges, delay) catch return error.OutOfMemory;
+                if (ack_buf.items.len > room) return;
+                b.frames.appendSlice(conn.gpa, ack_buf.items) catch return error.OutOfMemory;
+                b.ack_included = true;
+            }
+
+            fn flush(b: *@This(), conn: *Connection, sp: Space, sp_st: *SpaceState, ts: u64) Error!void {
+                if (b.frames.items.len == 0) return;
+                if (b.ack_eliciting) {
+                    while (b.frames.items.len < 20) b.frames.append(conn.gpa, 0x00) catch return error.OutOfMemory;
+                }
+                var batch: StreamSentBatch = .{};
+                errdefer batch.deinit(conn.gpa);
+                for (b.streams.items) |item| {
+                    batch.append(conn.gpa, .{
+                        .id = item.id,
+                        .offset = item.offset,
+                        .len = item.len,
+                        .fin = item.fin,
+                    }) catch return error.OutOfMemory;
+                }
+                if (batch.len > 0) {
+                    sp_st.stream_sent.ensureUnusedCapacity(conn.gpa, 1) catch return error.OutOfMemory;
+                }
+                const pn = try conn.buildPacket(sp, b.frames.items, b.ack_eliciting, ts);
+                if (batch.len > 0) {
+                    sp_st.stream_sent.putAssumeCapacity(pn, batch);
+                }
+                for (b.streams.items) |item| {
+                    if (item.is_new and item.len > 0) {
+                        conn.conn_send_window.onSent(item.len);
+                        conn.send_windows.getPtr(item.id).?.onSent(item.len);
+                    }
+                    item.s.commit(item.offset, item.len, item.fin);
+                }
+                if (b.ack_included) clearAckPending(sp_st);
+                if (b.clears_max_data) conn.max_data_pending = false;
+                if (b.clears_max_streams_bidi) conn.max_streams_bidi_pending = false;
+                if (b.clears_max_streams_uni) conn.max_streams_uni_pending = false;
+                for (b.clears_max_stream_data.items) |id| _ = conn.max_stream_data_pending.remove(id);
+                b.frames.clearRetainingCapacity();
+                b.streams.clearRetainingCapacity();
+                b.clears_max_stream_data.clearRetainingCapacity();
+                b.ack_included = false;
+                b.ack_eliciting = false;
+                b.clears_max_data = false;
+                b.clears_max_streams_bidi = false;
+                b.clears_max_streams_uni = false;
+                b.staged_new_bytes = 0;
+            }
+
+            fn appendControlFrame(b: *@This(), conn: *Connection, sp: Space, sp_st: *SpaceState, room: usize, ts: u64, encoded: []const u8) Error!void {
+                try b.maybePrependAck(conn, sp, sp_st, room, ts);
+                if (b.frames.items.len > 0 and b.frames.items.len + encoded.len > room) {
+                    try b.flush(conn, sp, sp_st, ts);
+                    try b.maybePrependAck(conn, sp, sp_st, room, ts);
+                }
+                b.frames.appendSlice(conn.gpa, encoded) catch return error.OutOfMemory;
+                b.ack_eliciting = true;
+            }
+        };
+
+        var builder: PacketBuilder = .{};
+        defer builder.deinit(self.gpa);
+
+        try self.emitPendingBlockedFrames(space, now);
+
+        // Coalesce flow-control credit updates (MAX_DATA, MAX_STREAMS, MAX_STREAM_DATA)
+        // with any pending ACK and outgoing STREAM frames.
+        var scratch: std.ArrayListUnmanaged(u8) = .empty;
+        defer scratch.deinit(self.gpa);
+
+        if (self.max_data_pending) {
+            scratch.clearRetainingCapacity();
+            frame.encodeMaxData(&scratch, self.gpa, self.conn_recv_window.grant()) catch return error.OutOfMemory;
+            try builder.appendControlFrame(self, space, st, packet_room, now, scratch.items);
+            builder.clears_max_data = true;
+        }
         if (self.max_streams_bidi_pending) {
-            var mf: std.ArrayListUnmanaged(u8) = .empty;
-            defer mf.deinit(self.gpa);
-            frame.encodeMaxStreams(&mf, self.gpa, true, self.peer_bidi_streams.grant()) catch return error.OutOfMemory;
-            while (mf.items.len < 20) mf.append(self.gpa, 0x00) catch return error.OutOfMemory; // PADDING for HP
-            _ = try self.buildPacket(space, mf.items, true, now);
-            self.max_streams_bidi_pending = false;
+            scratch.clearRetainingCapacity();
+            frame.encodeMaxStreams(&scratch, self.gpa, true, self.peer_bidi_streams.grant()) catch return error.OutOfMemory;
+            try builder.appendControlFrame(self, space, st, packet_room, now, scratch.items);
+            builder.clears_max_streams_bidi = true;
         }
         if (self.max_streams_uni_pending) {
-            var mf: std.ArrayListUnmanaged(u8) = .empty;
-            defer mf.deinit(self.gpa);
-            frame.encodeMaxStreams(&mf, self.gpa, false, self.peer_uni_streams.grant()) catch return error.OutOfMemory;
-            while (mf.items.len < 20) mf.append(self.gpa, 0x00) catch return error.OutOfMemory; // PADDING for HP
-            _ = try self.buildPacket(space, mf.items, true, now);
-            self.max_streams_uni_pending = false;
+            scratch.clearRetainingCapacity();
+            frame.encodeMaxStreams(&scratch, self.gpa, false, self.peer_uni_streams.grant()) catch return error.OutOfMemory;
+            try builder.appendControlFrame(self, space, st, packet_room, now, scratch.items);
+            builder.clears_max_streams_uni = true;
         }
-
         if (self.max_stream_data_pending.count() > 0) {
             var ids: std.ArrayListUnmanaged(u64) = .empty;
             defer ids.deinit(self.gpa);
@@ -1520,12 +1673,10 @@ pub const Connection = struct {
                     _ = self.max_stream_data_pending.remove(id);
                     continue;
                 };
-                var mf: std.ArrayListUnmanaged(u8) = .empty;
-                defer mf.deinit(self.gpa);
-                frame.encodeMaxStreamData(&mf, self.gpa, id, rw.grant()) catch return error.OutOfMemory;
-                while (mf.items.len < 20) mf.append(self.gpa, 0x00) catch return error.OutOfMemory; // PADDING for HP
-                _ = try self.buildPacket(space, mf.items, true, now);
-                _ = self.max_stream_data_pending.remove(id);
+                scratch.clearRetainingCapacity();
+                frame.encodeMaxStreamData(&scratch, self.gpa, id, rw.grant()) catch return error.OutOfMemory;
+                try builder.appendControlFrame(self, space, st, packet_room, now, scratch.items);
+                builder.clears_max_stream_data.append(self.gpa, id) catch return error.OutOfMemory;
             }
         }
 
@@ -1535,8 +1686,6 @@ pub const Connection = struct {
         // does not remove the pending challenge.
         try self.flushPathChallenges(space, now);
 
-        // A conservative single-packet budget: one STREAM frame per packet.
-        const packet_room = self.framePayloadRoom(space);
         var stack_stream_ids: [64]u64 = undefined;
         const stream_count = self.send_streams.count();
         const stream_ids = if (stream_count <= stack_stream_ids.len)
@@ -1557,6 +1706,7 @@ pub const Connection = struct {
             // 9000 19.4): the final size is the bytes already written. It rides until
             // acked; loss re-arms resetOwed via onResetLost.
             if (s.resetOwed()) {
+                try builder.flush(self, space, st, now);
                 var rf: std.ArrayListUnmanaged(u8) = .empty;
                 defer rf.deinit(self.gpa);
                 frame.encodeResetStream(&rf, self.gpa, id, s.reset_code.?, s.reset_final_size) catch return error.OutOfMemory;
@@ -1568,46 +1718,58 @@ pub const Connection = struct {
                 continue; // no data follows a reset
             }
             while (s.pending()) {
-                // Peek a full packet's worth; a retransmit (offset below the send
-                // cursor) re-sends already-presented bytes, a new chunk presents
-                // fresh offsets. Only new bytes consume connection send-window credit
-                // (RFC 9000 4.1); the window is a monotonic high-water mark, so a
-                // retransmit and a pure FIN need none.
-                var chunk = s.peek(packet_room) orelse break;
+                try builder.maybePrependAck(self, space, st, packet_room, now);
+                const probe = s.peek(1) orelse break;
+                const id_len = varint.len(id) catch return error.ProtocolViolation;
+                const off_len: usize = if (probe.offset != 0) varint.len(probe.offset) catch return error.ProtocolViolation else 0;
+                const max_hdr_len = 1 + id_len + off_len + 2; // type + id + optional offset + up to 2-byte len varint
+                const min_needed = if (probe.data.len > 0) max_hdr_len + 1 else max_hdr_len;
+                if (builder.frames.items.len > 0 and builder.frames.items.len + min_needed > packet_room) {
+                    try builder.flush(self, space, st, now);
+                    try builder.maybePrependAck(self, space, st, packet_room, now);
+                }
+                const room_left = packet_room -| builder.frames.items.len;
+                const max_data = room_left -| max_hdr_len;
+                var chunk = s.peek(max_data) orelse break;
                 const is_new = chunk.offset >= s.sent;
                 if (is_new and chunk.data.len > 0) {
-                    // New bytes are bounded by BOTH the peer's flow-control grant
-                    // (MAX_DATA + MAX_STREAM_DATA, RFC 9000 4.1) and the congestion
-                    // window (RFC 9002 7): a retransmit or a pure FIN below is exempt,
-                    // since neither presents fresh offsets. cwnd limits bytes in
-                    // flight, so a packet already counts its header+tag; gate the new
-                    // stream bytes against the smallest remaining budget.
                     const sw = try self.sendWindow(id);
-                    const conn_credit = self.conn_send_window.available();
+                    const conn_credit = self.conn_send_window.available() -| builder.staged_new_bytes;
                     const stream_credit = sw.available();
                     if (conn_credit == 0) self.queueDataBlocked(self.conn_send_window.limit);
                     if (stream_credit == 0) try self.queueStreamDataBlocked(id, sw.limit);
-                    const credit = @min(@min(conn_credit, stream_credit), self.cc.available());
-                    if (credit == 0) break; // out of window or out of cwnd: keep new bytes queued
-                    if (chunk.data.len > credit) chunk = s.peek(@intCast(credit)).?; // shrink to fit
+                    const cc_credit = self.cc.available() -| builder.staged_new_bytes;
+                    const credit = @min(@min(conn_credit, stream_credit), cc_credit);
+                    if (credit == 0) break;
+                    if (chunk.data.len > credit) chunk = s.peek(@intCast(credit)).?;
                 }
                 if (chunk.data.len == 0 and !chunk.fin) break;
-                var frames: std.ArrayListUnmanaged(u8) = .empty;
-                defer frames.deinit(self.gpa);
-                frame.encodeStream(&frames, self.gpa, id, chunk.offset, chunk.data, chunk.fin) catch return error.OutOfMemory;
-                // Reserve the record slot BEFORE sending, so the packet is never put
-                // on the wire without a retransmit route (an OOM here leaves nothing
-                // queued).
-                st.stream_sent.ensureUnusedCapacity(self.gpa, 1) catch return error.OutOfMemory;
-                const pn = try self.buildPacket(space, frames.items, true, now);
-                st.stream_sent.putAssumeCapacity(pn, .{ .id = id, .offset = chunk.offset, .len = chunk.data.len, .fin = chunk.fin });
-                if (is_new) {
-                    self.conn_send_window.onSent(chunk.data.len); // monotonic: only new offsets
-                    (try self.sendWindow(id)).onSent(chunk.data.len);
+
+                frame.encodeStream(&builder.frames, self.gpa, id, chunk.offset, chunk.data, chunk.fin) catch return error.OutOfMemory;
+                builder.streams.append(self.gpa, .{
+                    .id = id,
+                    .s = s,
+                    .offset = chunk.offset,
+                    .len = chunk.data.len,
+                    .fin = chunk.fin,
+                    .is_new = is_new,
+                }) catch return error.OutOfMemory;
+                builder.ack_eliciting = true;
+                if (is_new) builder.staged_new_bytes += chunk.data.len;
+
+                const stream_done_for_now = if (is_new)
+                    (chunk.offset + chunk.data.len == s.end()) and (!s.fin or chunk.fin)
+                else
+                    (s.lost.items.len == 1 and chunk.data.len == s.lost.items[0].len and s.sent == s.end() and (!s.finOwedAtEnd() or chunk.fin)) or
+                        (s.lost.items.len == 0 and s.fin_lost and chunk.fin and s.sent == s.end());
+                if (!stream_done_for_now or packet_room -| builder.frames.items.len < 24) {
+                    try builder.flush(self, space, st, now);
+                } else {
+                    break; // finished this stream; keep packet open to coalesce the next stream
                 }
-                s.commit(chunk.offset, chunk.data.len, chunk.fin);
             }
         }
+        try builder.flush(self, space, st, now);
         try self.emitPendingBlockedFrames(space, now);
 
         // STOP_SENDING frames owed to peers (RFC 9000 19.5): one per packet, recorded
@@ -1661,6 +1823,10 @@ pub const Connection = struct {
             self.retire_cid_inflight.putAssumeCapacity(pn, seq);
             entry.value_ptr.in_flight = true;
         }
+
+        // Emit a standalone ACK only when nothing above piggybacked it and the
+        // delayed-ACK threshold (2 ack-eliciting packets, gap, 0-RTT, or timer) is met.
+        if (ackDue(st, now)) try self.sendAck(space, now);
     }
 
     /// Process an incoming ACK for `space`: fold it into recovery, free the STREAM
@@ -1684,18 +1850,23 @@ pub const Connection = struct {
             if (try recordPeerEcnCounts(st, ecn)) self.cc.onEcnCe(a.largest);
         }
         for (acked_pns.items) |pn| {
-            if (st.stream_sent.fetchRemove(pn)) |e| {
-                if (self.send_streams.get(e.value.id)) |s| {
-                    try s.onAck(e.value.offset, e.value.len, e.value.fin);
-                    // A response whose every byte and FIN is now acked has nothing
-                    // left to retransmit; reclaim it so a completed stream's send half
-                    // does not linger (dropStream could not free it while in flight).
-                    if (s.fullyAcked()) {
-                        _ = self.send_streams.remove(e.value.id);
-                        _ = self.send_windows.remove(e.value.id);
-                        _ = self.peer_reset_streams.remove(e.value.id);
-                        s.deinit();
-                        self.gpa.destroy(s);
+            if (st.stream_sent.fetchRemove(pn)) |entry| {
+                var batch = entry.value;
+                defer batch.deinit(self.gpa);
+                for (0..batch.len) |idx| {
+                    const sent = batch.at(idx);
+                    if (self.send_streams.get(sent.id)) |s| {
+                        try s.onAck(sent.offset, sent.len, sent.fin);
+                        // A stream whose every byte and FIN is now acked has nothing
+                        // left to retransmit; reclaim it so a completed stream's send half
+                        // does not linger (dropStream could not free it while in flight).
+                        if (s.fullyAcked()) {
+                            _ = self.send_streams.remove(sent.id);
+                            _ = self.send_windows.remove(sent.id);
+                            _ = self.peer_reset_streams.remove(sent.id);
+                            s.deinit();
+                            self.gpa.destroy(s);
+                        }
                     }
                 }
             }
@@ -1788,8 +1959,13 @@ pub const Connection = struct {
         _ = st.rec.detectLost(&self.rtt, &self.cc, now, self.ackDelayFor(space), &lost_pns, self.gpa) catch return error.OutOfMemory;
         var crypto_lost = false;
         for (lost_pns.items) |pn| {
-            if (st.stream_sent.fetchRemove(pn)) |e| {
-                if (self.send_streams.get(e.value.id)) |s| try s.onLost(e.value.offset, e.value.len, e.value.fin);
+            if (st.stream_sent.fetchRemove(pn)) |entry| {
+                var batch = entry.value;
+                defer batch.deinit(self.gpa);
+                for (0..batch.len) |idx| {
+                    const sent = batch.at(idx);
+                    if (self.send_streams.get(sent.id)) |s| try s.onLost(sent.offset, sent.len, sent.fin);
+                }
             }
             if (st.crypto_sent.fetchRemove(pn)) |e| {
                 try st.crypto_send.onLost(e.value.offset, e.value.len, false);
@@ -1857,6 +2033,10 @@ pub const Connection = struct {
         if (self.closed) return null;
         var earliest: ?u64 = null;
         if (self.idle_deadline) |t| earliest = minOpt(earliest, t);
+        const app = &self.spaces[@intFromEnum(Space.application)];
+        if (app.ack_pending and app.send_keys != null) {
+            if (app.ack_deadline) |t| earliest = minOpt(earliest, t);
+        }
         for (&self.spaces, 0..) |*st, i| {
             if (st.rec.loss_time) |t| earliest = minOpt(earliest, t);
             if (st.rec.ptoDeadline(&self.rtt, self.ackDelayFor(@enumFromInt(i)))) |t| earliest = minOpt(earliest, t);
@@ -1899,6 +2079,14 @@ pub const Connection = struct {
             st.pto_fired_anchor = st.rec.last_ack_eliciting_sent_time;
             if (st.rec.onPtoExpired()) |pn| try self.sendProbe(@enumFromInt(i), pn, now);
         }
+
+        // (3) Delayed application-space ACK deadline expired (RFC 9000 13.2.1).
+        const app = &self.spaces[@intFromEnum(Space.application)];
+        if (app.ack_pending and app.send_keys != null) {
+            if (app.ack_deadline) |d| {
+                if (now >= d) try self.sendAck(.application, now);
+            }
+        }
     }
 
     pub fn idleTimedOut(self: *const Connection) bool {
@@ -1920,17 +2108,17 @@ pub const Connection = struct {
                 return;
             }
         }
-        // ... or the oldest unacked STREAM range.
-        if (st.stream_sent.get(pn)) |sent| {
-            if (self.send_streams.get(sent.id)) |s| {
-                try s.onLost(sent.offset, sent.len, sent.fin);
-                // If the original data was already acked, onLost clips the range to
-                // nothing (it is below base_offset) and queues no resend. Fall through
-                // to a PING so a probe still reaches the wire - otherwise the PTO
-                // advanced its backoff/latch with nothing sent and the timer would
-                // spin on an unsatisfiable deadline.
-                if (s.pending()) return;
+        // ... or the oldest unacked STREAM range(s).
+        if (st.stream_sent.get(pn)) |batch| {
+            var queued_any = false;
+            for (0..batch.len) |idx| {
+                const sent = batch.at(idx);
+                if (self.send_streams.get(sent.id)) |s| {
+                    try s.onLost(sent.offset, sent.len, sent.fin);
+                    if (s.pending()) queued_any = true;
+                }
             }
+            if (queued_any) return;
         }
         // ... or the RESET_STREAM the probed packet carried: re-arm it so flushSend
         // re-sends the reset rather than wasting the probe on a PING (RFC 9000 13.3).
@@ -2276,28 +2464,28 @@ pub const Connection = struct {
         st.crypto_send.deinit(); // free the retained handshake bytes; the space is dead
         st.crypto_send = stream.SendStream.init(self.gpa);
         st.recv_ranges.ranges.clearRetainingCapacity(); // no more ACKs for a dead space
+        clearAckPending(st);
     }
 
     fn sendAck(self: *Connection, space: Space, now: u64) Error!void {
         const st = &self.spaces[@intFromEnum(space)];
         if (st.send_keys == null) {
             if (space == .application) return; // 0-RTT is acked with later 1-RTT keys.
-            st.ack_pending = false; // space discarded (e.g. handshake confirmed): nothing to ack with
+            clearAckPending(st); // space discarded (e.g. handshake confirmed): nothing to ack with
             return;
         }
         if (st.recv_ranges.isEmpty()) return;
         var frames: std.ArrayListUnmanaged(u8) = .empty;
         defer frames.deinit(self.gpa);
-        // The full received-pn range set (RFC 9000 19.3), so a peer with gaps detects
-        // loss accurately. Ack-delay is 0 for now (immediate ack, no coalescing).
-        frame.encodeAckRanges(&frames, self.gpa, &st.recv_ranges, 0) catch return error.OutOfMemory;
+        const delay = self.encodeAckDelay(space, st, now);
+        frame.encodeAckRanges(&frames, self.gpa, &st.recv_ranges, delay) catch return error.OutOfMemory;
         // An ACK that does not fit the anti-amplification budget is simply deferred
         // (the ack_pending flag stays set so a later send re-attempts), never fatal.
         _ = self.buildPacket(space, frames.items, false, now) catch |e| switch (e) {
             error.AmplificationLimited => return,
             else => return e,
         };
-        st.ack_pending = false;
+        clearAckPending(st);
     }
 
     fn minimumInitialFramePayload(self: *const Connection) Error!usize {
@@ -2667,22 +2855,45 @@ pub const Connection = struct {
         if (space == .handshake) self.validateCurrentPath();
 
         st.recv_ranges.ensureCanAdd(self.gpa, opened.pn) catch return error.OutOfMemory;
-        self.dispatchFrames(opened.payload, space, long, context.now) catch |err| {
+        const ack_eliciting = self.dispatchFrames(opened.payload, space, long, context.now) catch |err| {
             if (err == error.OutOfMemory) {
                 // Frame handlers may have committed state, so this packet must never be replayed or acknowledged.
                 self.receive_failure = err;
                 self.closed = true;
-                for (&self.spaces) |*state| state.ack_pending = false;
+                for (&self.spaces) |*state| clearAckPending(state);
                 self.clearSend();
             }
             return err;
         };
+        const prev_largest = st.largest_recv_pn;
         st.recv_ranges.add(self.gpa, opened.pn) catch unreachable; // ensureCanAdd reserved the only possible allocation.
-        st.largest_recv_pn = if (st.largest_recv_pn) |largest| @max(largest, opened.pn) else opened.pn;
+        if (st.largest_recv_pn == null or opened.pn > st.largest_recv_pn.?) {
+            st.largest_recv_pn = opened.pn;
+            st.largest_recv_time = context.now;
+        }
         self.resetIdleTimer(context.now);
 
-        // Acknowledge the space if it carried an ack-eliciting frame this packet.
-        if (st.ack_pending) try self.sendAck(space, context.now);
+        if (ack_eliciting) {
+            st.ack_pending = true;
+            st.ack_eliciting_since_ack +|= 1;
+            const non_default_path = self.current_path_token != null and
+                self.default_path_token != null and
+                self.current_path_token.? != self.default_path_token.?;
+            if (space != .application or non_default_path) {
+                // Initial/Handshake spaces and non-default migration paths ACK immediately (RFC 9000 13.2.1, 9.3).
+                try self.sendAck(space, context.now);
+            } else if (st.send_keys == null) {
+                // 0-RTT packets are acknowledged as soon as 1-RTT send keys exist.
+                st.ack_immediate = true;
+            } else {
+                if ((prev_largest != null and opened.pn < prev_largest.?) or st.recv_ranges.ranges.items.len > 1) {
+                    st.ack_immediate = true;
+                }
+                if (st.ack_deadline == null) {
+                    st.ack_deadline = std.math.add(u64, context.now, self.localAckDelayUs()) catch std.math.maxInt(u64);
+                }
+            }
+        }
     }
 
     fn recordAuthenticatedPath(self: *Connection, context: *ReceiveContext) Error!void {
@@ -2802,25 +3013,26 @@ pub const Connection = struct {
         };
     }
 
-    fn dispatchFrames(self: *Connection, payload: []const u8, space: Space, long: bool, now: u64) Error!void {
+    fn dispatchFrames(self: *Connection, payload: []const u8, space: Space, long: bool, now: u64) Error!bool {
+        var ack_eliciting = false;
         var rest = payload;
         while (rest.len > 0) {
             const d = frame.decode(rest) catch return error.ProtocolViolation;
-            try self.handleFrame(d.frame, space, long, now);
+            if (try self.handleFrame(d.frame, space, long, now)) ack_eliciting = true;
             if (d.len == 0) break;
             rest = rest[d.len..];
         }
+        return ack_eliciting;
     }
 
-    fn handleFrame(self: *Connection, f: frame.Frame, space: Space, long: bool, now: u64) Error!void {
+    fn handleFrame(self: *Connection, f: frame.Frame, space: Space, long: bool, now: u64) Error!bool {
         // RFC 9000 12.4: only PADDING, PING, ACK, CRYPTO, and CONNECTION_CLOSE are
         // permitted in the Initial and Handshake spaces. STREAM and the other
         // 1-RTT frames in those spaces are a PROTOCOL_VIOLATION - the recv mirror of
         // keeping STREAM out of Initial on the send side.
         if (!frameAllowedIn(space, long, f)) return error.ProtocolViolation;
 
-        const st = &self.spaces[@intFromEnum(space)];
-        if (frameAckEliciting(f)) st.ack_pending = true;
+        const ack_eliciting = frameAckEliciting(f);
         switch (f) {
             .padding => {},
             .ping => {},
@@ -2870,6 +3082,7 @@ pub const Connection = struct {
                 }
             },
         }
+        return ack_eliciting;
     }
 
     fn onNewToken(self: *Connection, token: []const u8) Error!void {
@@ -3608,6 +3821,7 @@ fn expectQueuedAppFrameTag(conn: *Connection, index: usize, want: std.meta.Tag(f
 const DecodedQueuedAppFrame = struct {
     work: []u8,
     plaintext: []u8,
+    payload: []const u8,
     frame: frame.Frame,
 };
 
@@ -3631,7 +3845,7 @@ fn decodeQueuedAppFrame(conn: *Connection, index: usize) !DecodedQueuedAppFrame 
     errdefer gpa.free(plaintext);
     const payload = try crypto.open(testAppKeys(), pn, header, ciphertext, plaintext);
     const decoded = try frame.decode(payload);
-    return .{ .work = work, .plaintext = plaintext, .frame = decoded.frame };
+    return .{ .work = work, .plaintext = plaintext, .payload = payload, .frame = decoded.frame };
 }
 
 fn sendPacketUnderAllocationFailure(gpa: std.mem.Allocator) !void {
@@ -4164,6 +4378,8 @@ test "challengePath emits PATH_CHALLENGE and matching PATH_RESPONSE validates th
     try testing.expect(conn.address_validated);
     try testing.expectEqual(@as(usize, 0), conn.pending_path_challenges.count());
     try testing.expectEqual(@as(usize, 0), conn.path_challenge_inflight.count());
+    try testing.expect(conn.spaces[@intFromEnum(Space.application)].ack_pending);
+    try conn.onTimeout(conn.nextTimeout().?);
     try expectFirstQueuedAppFrameTag(&conn, .ack);
 
     try conn.receiveDatagram(dgram, 2001);
@@ -4364,6 +4580,8 @@ test "passive MAX_DATA is ack-eliciting" {
     defer gpa.free(dgram);
 
     try conn.receiveDatagram(dgram, 1000);
+    try testing.expect(conn.spaces[@intFromEnum(Space.application)].ack_pending);
+    try conn.onTimeout(conn.nextTimeout().?);
     try expectFirstQueuedAppFrameTag(&conn, .ack);
 }
 
@@ -4399,6 +4617,8 @@ test "BLOCKED frames are retained and ack-eliciting" {
     try testing.expectEqual(@as(u64, 12), conn.peer_stream_data_blocked.get(0).?);
     try testing.expectEqual(@as(?u64, 2), conn.peer_streams_blocked_bidi_limit);
     try testing.expectEqual(@as(?u64, 3), conn.peer_streams_blocked_uni_limit);
+    try testing.expect(conn.spaces[@intFromEnum(Space.application)].ack_pending);
+    try conn.onTimeout(conn.nextTimeout().?);
     try expectFirstQueuedAppFrameTag(&conn, .ack);
 }
 
@@ -4489,6 +4709,8 @@ test "PATH_RESPONSE is ack-eliciting" {
     defer gpa.free(dgram);
 
     try conn.receiveDatagram(dgram, 1000);
+    try testing.expect(conn.spaces[@intFromEnum(Space.application)].ack_pending);
+    try conn.onTimeout(conn.nextTimeout().?);
     try expectFirstQueuedAppFrameTag(&conn, .ack);
 }
 
@@ -5173,6 +5395,8 @@ test "issueLocalConnectionId emits NEW_CONNECTION_ID and accepts packets for it"
     const addressed_to_new_cid = try testBuildApp(gpa, &cid, 0, &ping);
     defer gpa.free(addressed_to_new_cid);
     try conn.receiveDatagram(addressed_to_new_cid, 2000);
+    try testing.expect(conn.spaces[@intFromEnum(Space.application)].ack_pending);
+    try conn.onTimeout(conn.nextTimeout().?);
     try expectFirstQueuedAppFrameTag(&conn, .ack);
 }
 
@@ -5858,12 +6082,22 @@ test "opening later peer streams advertises previously closed capacity" {
     try conn.receiveDatagram(opened, 2000);
     try conn.flushSend(3000);
 
-    const decoded = try decodeQueuedAppFrame(&conn, 1);
+    try testing.expectEqual(@as(usize, 1), conn.datagramLengths().len);
+    const decoded = try decodeQueuedAppFrame(&conn, 0);
     defer gpa.free(decoded.work);
     defer gpa.free(decoded.plaintext);
-    try testing.expectEqual(@as(std.meta.Tag(frame.Frame), .max_streams), std.meta.activeTag(decoded.frame));
-    try testing.expect(decoded.frame.max_streams.bidi);
-    try testing.expectEqual(@as(u64, 5), decoded.frame.max_streams.max);
+    var rest = decoded.payload;
+    var found_max_streams = false;
+    while (rest.len > 0) {
+        const d = try frame.decode(rest);
+        if (d.frame == .max_streams) {
+            try testing.expect(d.frame.max_streams.bidi);
+            try testing.expectEqual(@as(u64, 5), d.frame.max_streams.max);
+            found_max_streams = true;
+        }
+        rest = rest[d.len..];
+    }
+    try testing.expect(found_max_streams);
 }
 
 test "local stream creation is limited by peer initial_max_streams" {
@@ -6005,7 +6239,25 @@ test "consuming stream data advertises raised MAX_DATA and MAX_STREAM_DATA" {
     try conn.flushSend(2000);
     try testing.expect(!conn.max_data_pending); // emitted
     try testing.expect(!conn.max_stream_data_pending.contains(1)); // emitted
-    try testing.expect(conn.datagramLengths().len >= 2);
+    try testing.expectEqual(@as(usize, 1), conn.datagramLengths().len);
+    const decoded = try decodeQueuedAppFrame(&conn, 0);
+    defer gpa.free(decoded.work);
+    defer gpa.free(decoded.plaintext);
+    var rest = decoded.payload;
+    var saw_ack = false;
+    var saw_max_data = false;
+    var saw_max_stream_data = false;
+    while (rest.len > 0) {
+        const d = try frame.decode(rest);
+        switch (d.frame) {
+            .ack => saw_ack = true,
+            .max_data => saw_max_data = true,
+            .max_stream_data => saw_max_stream_data = true,
+            else => {},
+        }
+        rest = rest[d.len..];
+    }
+    try testing.expect(saw_ack and saw_max_data and saw_max_stream_data);
 }
 
 // ---- TLS handshake seam tests ----------------------------------------------
@@ -7462,8 +7714,9 @@ test "ACK progress releases the PTO latch so a later loss can re-fire" {
 
     // Two packets sent at the SAME time -> they share one ack-eliciting anchor.
     try sender.sendStreamData(1, "aaaa", false);
+    try sender.flushSend(1000); // pn 0 (stream 1), anchor 1000
     try sender.sendStreamData(2, "bbbb", false);
-    try sender.flushSend(1000); // pn 0 (stream 1), pn 1 (stream 2), anchor 1000
+    try sender.flushSend(1000); // pn 1 (stream 2), anchor 1000
 
     const d1 = sender.nextTimeout().?;
     try sender.onTimeout(d1 + 1); // PTO fires for anchor 1000, latch = 1000
@@ -7480,4 +7733,96 @@ test "ACK progress releases the PTO latch so a later loss can re-fire" {
     const d2 = sender.nextTimeout().?;
     try sender.onTimeout(d2 + 1);
     try testing.expect(sender.hasPendingSend()); // a new probe was queued
+}
+
+test "delayed ACK waits for 2 packets, piggybacks on data, or fires on max_ack_delay" {
+    const gpa = testing.allocator;
+    const dcid = [_]u8{ 0x51, 0x52, 0x53, 0x54 };
+
+    // 1. Single in-order 1-RTT packet arms ack_deadline without emitting an ACK immediately.
+    var conn = try Connection.init(gpa, .server, &dcid);
+    defer conn.deinit();
+    testInstallAppKeys(&conn);
+    const ping = [_]u8{0x01} ++ [_]u8{0x00} ** 19;
+    const p0 = try testBuildApp(gpa, &dcid, 0, &ping);
+    defer gpa.free(p0);
+    try conn.receiveDatagram(p0, 1000);
+    try conn.flushSend(1000);
+    try testing.expectEqual(@as(usize, 0), conn.datagramLengths().len);
+    const deadline = conn.nextTimeout().?;
+    try testing.expectEqual(@as(u64, 1000 + conn.local_tp.max_ack_delay_ms * std.time.us_per_ms), deadline);
+
+    // Timer firing emits the ACK with non-zero encoded ack_delay.
+    try conn.onTimeout(deadline);
+    try testing.expectEqual(@as(usize, 1), conn.datagramLengths().len);
+    const ack_pkt = try decodeQueuedAppFrame(&conn, 0);
+    defer gpa.free(ack_pkt.work);
+    defer gpa.free(ack_pkt.plaintext);
+    try testing.expectEqual(@as(std.meta.Tag(frame.Frame), .ack), std.meta.activeTag(ack_pkt.frame));
+    try testing.expect(ack_pkt.frame.ack.delay > 0);
+    conn.clearSend();
+
+    // 2. Two ack-eliciting packets trigger an ACK on flushSend.
+    const p1 = try testBuildApp(gpa, &dcid, 1, &ping);
+    defer gpa.free(p1);
+    const p2 = try testBuildApp(gpa, &dcid, 2, &ping);
+    defer gpa.free(p2);
+    try conn.receiveDatagram(p1, 50_000);
+    try conn.receiveDatagram(p2, 50_100);
+    try conn.flushSend(50_200);
+    try testing.expectEqual(@as(usize, 1), conn.datagramLengths().len);
+    try expectFirstQueuedAppFrameTag(&conn, .ack);
+    conn.clearSend();
+
+    // 3. Outgoing STREAM data piggybacks a pending ACK in the same packet.
+    const p3 = try testBuildApp(gpa, &dcid, 3, &ping);
+    defer gpa.free(p3);
+    try conn.receiveDatagram(p3, 60_000);
+    try conn.sendStreamData(1, "reply", true);
+    try conn.flushSend(60_100);
+    try testing.expectEqual(@as(usize, 1), conn.datagramLengths().len);
+    try testing.expect(!conn.spaces[@intFromEnum(Space.application)].ack_pending);
+    const piggy = try decodeQueuedAppFrame(&conn, 0);
+    defer gpa.free(piggy.work);
+    defer gpa.free(piggy.plaintext);
+    var rest = piggy.payload;
+    var saw_ack = false;
+    var saw_stream = false;
+    while (rest.len > 0) {
+        const d = try frame.decode(rest);
+        if (d.frame == .ack) saw_ack = true;
+        if (d.frame == .stream) saw_stream = true;
+        rest = rest[d.len..];
+    }
+    try testing.expect(saw_ack and saw_stream);
+}
+
+test "coalesced multi-stream packet tracks loss and ACK for every stream" {
+    const gpa = testing.allocator;
+    const dcid = [_]u8{ 0x61, 0x62, 0x63, 0x64 };
+    var sender = try Connection.init(gpa, .server, &dcid);
+    defer sender.deinit();
+    testInstallAppKeys(&sender);
+
+    // Pack 5 small streams (spilling past the 4-entry inline batch) into one packet.
+    try sender.sendStreamData(3, "s3", true);
+    try sender.sendStreamData(7, "s7", true);
+    try sender.sendStreamData(11, "s11", true);
+    try sender.sendStreamData(1, "s1", true);
+    try sender.sendStreamData(5, "s5", true);
+    try sender.flushSend(1000);
+    try testing.expectEqual(@as(usize, 1), sender.datagramLengths().len);
+    sender.clearSend();
+
+    // PTO on pn 0 must re-queue all 5 streams and re-send them coalesced.
+    const d1 = sender.nextTimeout().?;
+    try sender.onTimeout(d1 + 1);
+    try sender.flushSend(d1 + 2);
+    try testing.expectEqual(@as(usize, 1), sender.datagramLengths().len);
+
+    // ACKing pn 0 acknowledges and reclaims all 5 finished streams.
+    const ack = try buildAppAck(gpa, &dcid, 0, 0, 0);
+    defer gpa.free(ack);
+    try sender.receiveDatagram(ack, d1 + 3);
+    try testing.expectEqual(@as(u32, 0), sender.send_streams.count());
 }

@@ -226,14 +226,11 @@ def assert_zttp_client_to_aioquic_server(tmp: Path) -> None:
         resumed_server.receive_datagram(datagram, ("client-early", 1234), 0.010)
         early_events.extend(drain_quic_to_h3(resumed_server, resumed_h3))
     early_headers = [event for event in early_events if isinstance(event, HeadersReceived)]
-    early_data = [event for event in early_events if isinstance(event, DataReceived)]
     if (
         not early_headers
         or (b":method", b"GET") not in early_headers[0].headers
         or (b":path", b"/early-interop") not in early_headers[0].headers
-        or not early_data
-        or early_data[-1].data != b""
-        or not early_data[-1].stream_ended
+        or not early_headers[0].stream_ended
         or not resumed_server.tls.early_data_accepted
         or resumed_server._handshake_complete
     ):
@@ -320,14 +317,11 @@ def assert_zttp_client_to_aioquic_server(tmp: Path) -> None:
         server.receive_datagram(datagram, migrated_client, 0.0052)
         key_update_received.extend(drain_quic_to_h3(server, h3))
     key_update_headers = [event for event in key_update_received if isinstance(event, HeadersReceived)]
-    key_update_data = [event for event in key_update_received if isinstance(event, DataReceived)]
     if (
         not key_update_headers
         or (b":method", b"GET") not in key_update_headers[0].headers
         or (b":path", b"/key-update") not in key_update_headers[0].headers
-        or not key_update_data
-        or key_update_data[-1].data != b""
-        or not key_update_data[-1].stream_ended
+        or not key_update_headers[0].stream_ended
     ):
         close_event = getattr(server, "_close_event", None)
         raise SystemExit(

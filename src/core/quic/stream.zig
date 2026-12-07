@@ -387,7 +387,7 @@ pub const SendStream = struct {
         return .{ .offset = self.sent, .data = self.buf.items[lo .. lo + n], .fin = carries_fin };
     }
 
-    fn finOwedAtEnd(self: *const SendStream) bool {
+    pub fn finOwedAtEnd(self: *const SendStream) bool {
         return self.fin and !self.fin_acked and (!self.fin_sent or self.fin_lost);
     }
 
