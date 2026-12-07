@@ -214,8 +214,9 @@ pub const RecvStream = struct {
         return credited;
     }
 
-    /// Has every byte through the final size been delivered into `ready`?
+    /// Has every byte through the final size been delivered into `ready` (FIN, not reset)?
     pub fn isFinished(self: *const RecvStream) bool {
+        if (self.state == .reset_recvd) return false;
         return if (self.final_size) |fs| self.contiguous >= fs else false;
     }
 
@@ -782,4 +783,16 @@ test "SendStream re-sends a lost FIN exactly once" {
     try std.testing.expectEqualStrings("hi", r.data);
     s.commit(r.offset, r.data.len, true);
     try std.testing.expect(!s.pending()); // FIN owed exactly once
+}
+
+test "RecvStream.isFinished returns false after reset even at final size" {
+    const gpa = std.testing.allocator;
+    var s = RecvStream.init(gpa);
+    defer s.deinit();
+
+    _ = try s.push(0, "head", false);
+    _ = try s.onReset(0x10c, 4);
+    try std.testing.expectEqual(RecvState.reset_recvd, s.state);
+    try std.testing.expect(!s.isFinished());
+    try std.testing.expect(s.isTerminal());
 }
