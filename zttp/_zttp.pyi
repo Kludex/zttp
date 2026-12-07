@@ -419,7 +419,7 @@ class H2Connection(Connection):
         headers: list[tuple[bytes, bytes]],
         end_stream: bool = ...,
     ) -> Stream:
-        """Open a request stream and return its `Stream` (client role)."""
+        """Open a request stream and return its `Stream` (client role). ASCII header names are lowercased."""
 
     def initiate_upgrade_connection(
         self,
@@ -539,7 +539,7 @@ class H3Connection(Connection):
         headers: list[tuple[bytes, bytes]],
         end_stream: bool = ...,
     ) -> Stream:
-        """Open a request stream and return its `Stream` (client role)."""
+        """Open a request stream and return its `Stream` (client role). ASCII header names are lowercased."""
 
     def handshake_complete(self) -> bool:
         """Whether the QUIC TLS handshake has completed."""

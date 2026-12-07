@@ -116,11 +116,9 @@ pub const Writer = struct {
     }
 
     /// Serialize a request head (client role). The pseudo-headers are emitted
-    /// first, in the canonical order, then the regular headers. Allocates a new
-    /// odd stream id and returns it. `end_stream` marks a bodyless request.
-    /// Serialize a request head (client role), allocating and returning the next
-    /// odd client stream id. Rejects malformed or nonzero `content-length` when
-    /// `end_stream` is true.
+    /// first, in the canonical order, then the regular headers. Allocates and
+    /// returns a new odd stream id. `end_stream` marks a bodyless request and
+    /// rejects a malformed or nonzero `content-length`.
     pub fn sendRequest(self: *Writer, method: []const u8, target: []const u8, scheme: []const u8, authority: []const u8, headers: []const Header, end_stream: bool) WriteError!u32 {
         if (self.role != .client) return error.LocalProtocol; // only a client opens request streams
         const id = self.next_local_id;
