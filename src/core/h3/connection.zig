@@ -1667,7 +1667,6 @@ pub const Connection = struct {
     fn streamSend(self: *Connection, id: u64, bytes: []const u8, fin: bool) Error!void {
         self.qc.sendStreamData(id, bytes, fin) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.StreamLimitError => return error.StreamLimitError,
             else => return error.H3Error, // FinalSizeError etc.
         };
     }

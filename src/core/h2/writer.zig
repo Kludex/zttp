@@ -6,6 +6,7 @@
 //! its output back through a Connection.
 
 const std = @import("std");
+const ascii = @import("../ascii.zig");
 const constants = @import("constants.zig");
 const frame_mod = @import("frame.zig");
 const encoder = @import("hpack/encoder.zig");
@@ -121,6 +122,14 @@ pub const Writer = struct {
         // Stream ids are 31-bit; once exhausted the connection must be replaced
         // (RFC 9113 5.1.1), not wrap around and reuse an id.
         if (id > @as(u32, @intCast(constants.MAX_WINDOW_SIZE))) return error.LocalProtocol;
+        if (end_stream) {
+            for (headers) |h| {
+                if (std.mem.eql(u8, h.name, "content-length")) {
+                    const cl = ascii.parseDecimal(u64, h.value) orelse return error.InvalidField;
+                    if (cl != 0) return error.LocalProtocol;
+                }
+            }
+        }
         self.next_local_id += 2;
         const pseudo = [_]Header{
             .{ .name = ":method", .value = method },

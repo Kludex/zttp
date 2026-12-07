@@ -1310,8 +1310,9 @@ pub const Connection = struct {
     /// verified, or the server has verified the client's Finished.
     pub fn handshakeComplete(self: *const Connection) bool {
         if (self.role == .client) {
-            if (self.tls_client) |*tc| return tc.state == .complete;
-            return self.spaces[@intFromEnum(Space.application)].send_keys != null;
+            const has_app_keys = self.spaces[@intFromEnum(Space.application)].send_keys != null;
+            if (self.tls_client) |*tc| return tc.state == .complete and has_app_keys;
+            return has_app_keys;
         }
         return self.handshake_confirmed;
     }
