@@ -288,13 +288,13 @@ pub const SendStream = struct {
         return self.base_offset + self.buf.items.len - self.buf_head;
     }
 
-    /// Every written byte (and the FIN, if one was written) has been acknowledged,
-    /// so nothing remains to retransmit and the stream can be dropped. Acked bytes
-    /// are freed off the front, so an empty buffer means all bytes are acked. A reset
-    /// stream is done once its RESET_STREAM is acked (the unsent data is abandoned).
+    /// Every written byte and the stream's FIN (or its RESET_STREAM) have been
+    /// acknowledged, so nothing remains to send or retransmit and the stream can be
+    /// dropped. An un-finished stream stays alive so later writes continue from its
+    /// offset instead of restarting at 0.
     pub fn fullyAcked(self: *const SendStream) bool {
         if (self.reset_code != null) return self.reset_acked;
-        return self.buf.items.len == self.buf_head and (!self.fin or self.fin_acked);
+        return self.fin and self.fin_acked and self.buf.items.len == self.buf_head;
     }
 
     /// Abort the sending part with `error_code` (RFC 9000 19.4). The first reset wins;
@@ -782,4 +782,27 @@ test "SendStream re-sends a lost FIN exactly once" {
     try std.testing.expectEqualStrings("hi", r.data);
     s.commit(r.offset, r.data.len, true);
     try std.testing.expect(!s.pending()); // FIN owed exactly once
+}
+
+test "SendStream.fullyAcked stays false until FIN or reset is acked" {
+    const gpa = std.testing.allocator;
+    var s = SendStream.init(gpa);
+    defer s.deinit();
+
+    try s.write("hello", false);
+    const c1 = s.peek(100).?;
+    s.commit(c1.offset, c1.data.len, false);
+    try s.onAck(0, 5, false);
+    try std.testing.expect(!s.fullyAcked());
+    try std.testing.expectEqual(@as(u64, 5), s.base_offset);
+
+    try s.write("world", true);
+    const c2 = s.peek(100).?;
+    try std.testing.expectEqual(@as(u64, 5), c2.offset);
+    try std.testing.expectEqualStrings("world", c2.data);
+    try std.testing.expect(c2.fin);
+    s.commit(c2.offset, c2.data.len, true);
+    try std.testing.expect(!s.fullyAcked());
+    try s.onAck(5, 5, true);
+    try std.testing.expect(s.fullyAcked());
 }

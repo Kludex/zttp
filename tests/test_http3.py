@@ -2023,3 +2023,101 @@ def test_http3_many_sequential_requests_on_one_connection() -> None:
         transfer(server, client, now)
         statuses = [e.status_code for e in drain_events(client) if isinstance(e, zttp.Response)]
         assert statuses == [200], (i, statuses)
+
+
+def test_http3_streaming_body_survives_intermediate_acks() -> None:
+    client, server = handshake_pair()
+    req_stream = client.send_request(b"POST", b"/upload", b"3", [(b"host", b"example.test")])
+    req_stream.send_data(b"first-")
+    assert transfer(client, server, 5000)
+    assert transfer(server, client, 6000)
+
+    req_stream.send_data(b"second")
+    req_stream.end_message()
+    assert transfer(client, server, 7000)
+
+    events = drain_events(server)
+    body = b"".join(e.data for e in events if isinstance(e, zttp.Data))
+    assert body == b"first-second"
+    assert any(isinstance(e, zttp.EndOfMessage) for e in events)
+    assert not client.is_closed()
+    assert not server.is_closed()
+
+
+def test_http3_dynamic_qpack_survives_past_stream_260() -> None:
+    client, server = handshake_pair()
+    now = 5000
+    last_stream_id = 0
+    for i in range(70):
+        now += 1000
+        req_stream = client.send_request(
+            b"GET",
+            b"/qpack",
+            b"3",
+            [(b"host", b"example.test"), (b"x-client-header", b"repeated-client-value")],
+        )
+        req_stream.end_message()
+        last_stream_id = req_stream.stream_id
+        assert transfer(client, server, now)
+        req = next(e for e in drain_events(server) if isinstance(e, zttp.Request))
+        rs = server.stream(req.stream_id)
+        rs.send_response(
+            200,
+            [(b"content-length", b"0"), (b"x-server-header", b"repeated-server-value")],
+            end_stream=True,
+        )
+        assert transfer(server, client, now)
+        resps = [e for e in drain_events(client) if isinstance(e, zttp.Response)]
+        assert len(resps) == 1, (i, resps)
+        assert resps[0].status_code == 200
+        assert not client.is_closed()
+        assert not server.is_closed()
+    assert last_stream_id >= 260
+
+
+def test_http3_qpack_settings_options_and_validation() -> None:
+    client = zttp.Connection(
+        zttp.CLIENT,
+        protocol=zttp.HTTP3,
+        qpack_max_table_capacity=0,
+        qpack_blocked_streams=0,
+        **CLIENT_CONFIG,
+    )
+    server = zttp.Connection(
+        zttp.SERVER,
+        protocol=zttp.HTTP3,
+        qpack_max_table_capacity=2048,
+        qpack_blocked_streams=4,
+        **SERVER_CONFIG,
+    )
+    assert transfer(client, server, 1000)
+    assert transfer(server, client, 2000)
+    assert transfer(client, server, 3000)
+    assert transfer(server, client, 4000)
+
+    client.initiate_connection()
+    server.initiate_connection()
+    assert transfer(client, server, 5000)
+    assert transfer(server, client, 6000)
+    drain_events(client)
+    drain_events(server)
+
+    assert server.peer_settings() == {
+        "max_field_section_size": 65536,
+        "qpack_max_table_capacity": 0,
+        "qpack_blocked_streams": 0,
+    }
+    assert client.peer_settings() == {
+        "max_field_section_size": 65536,
+        "qpack_max_table_capacity": 2048,
+        "qpack_blocked_streams": 4,
+    }
+
+    with pytest.raises(ValueError, match="qpack_max_table_capacity"):
+        zttp.Connection(zttp.CLIENT, protocol=zttp.HTTP3, qpack_max_table_capacity=-1, **CLIENT_CONFIG)
+    with pytest.raises(ValueError, match="qpack_max_table_capacity"):
+        zttp.Connection(zttp.CLIENT, protocol=zttp.HTTP3, qpack_max_table_capacity=True, **CLIENT_CONFIG)
+    with pytest.raises(ValueError, match="qpack_max_table_capacity"):
+        zttp.Connection(zttp.CLIENT, protocol=zttp.HTTP3, qpack_max_table_capacity=1 << 62, **CLIENT_CONFIG)
+    with pytest.raises(ValueError, match="qpack_blocked_streams"):
+        zttp.Connection(zttp.SERVER, protocol=zttp.HTTP3, qpack_blocked_streams=-1, **SERVER_CONFIG)

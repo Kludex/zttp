@@ -312,6 +312,8 @@ class Connection:
         ephemeral_seed: bytes | None = ...,
         alpn: bytes | None = ...,
         resumption: SessionResumption | None = ...,
+        qpack_max_table_capacity: int | None = ...,
+        qpack_blocked_streams: int | None = ...,
     ) -> H3Connection: ...
     @overload
     def __new__(
@@ -331,6 +333,8 @@ class Connection:
         early_data: bool = ...,
         remembered_transport_params: bytes | None = ...,
         validation_token: bytes | None = ...,
+        qpack_max_table_capacity: int | None = ...,
+        qpack_blocked_streams: int | None = ...,
     ) -> H3Connection: ...
     @overload
     def __new__(cls, role: int, protocol: Literal[2]) -> H2Connection: ...
