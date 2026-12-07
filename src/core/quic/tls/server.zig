@@ -171,18 +171,17 @@ pub const Server = struct {
         if (!from_store) return false;
         const max = credential.max_early_data_size orelse return false;
         if (max == 0 or credential.early_data_used) return false;
-        if (credential.early_data_h3_settings) |remembered| {
-            if (current_h3) |current| {
-                // RFC 9204 3.2.3: a nonzero remembered QPACK table capacity must match on accepted 0-RTT.
-                if (remembered.qpack_max_table_capacity != 0 and
-                    remembered.qpack_max_table_capacity != current.qpack_max_table_capacity)
-                {
-                    return false;
-                }
-                // RFC 9114 7.2.4.2: server must not reduce remembered blocked streams on accepted 0-RTT.
-                if (current.qpack_blocked_streams < remembered.qpack_blocked_streams) {
-                    return false;
-                }
+        if (current_h3) |current| {
+            const remembered = credential.early_data_h3_settings orelse return false;
+            // RFC 9204 3.2.3: a nonzero remembered QPACK table capacity must match on accepted 0-RTT.
+            if (remembered.qpack_max_table_capacity != 0 and
+                remembered.qpack_max_table_capacity != current.qpack_max_table_capacity)
+            {
+                return false;
+            }
+            // RFC 9114 7.2.4.2: server must not reduce remembered blocked streams on accepted 0-RTT.
+            if (current.qpack_blocked_streams < remembered.qpack_blocked_streams) {
+                return false;
             }
         }
         return true;
@@ -720,4 +719,8 @@ test "earlyDataAllowed rejects incompatible remembered QPACK settings" {
     var zero_cap = base;
     zero_cap.early_data_h3_settings = .{ .qpack_max_table_capacity = 0, .qpack_blocked_streams = 0 };
     try testing.expect(Server.earlyDataAllowed(0, true, zero_cap, true, .{ .qpack_max_table_capacity = 4096, .qpack_blocked_streams = 16 }));
+
+    var missing_h3 = base;
+    missing_h3.early_data_h3_settings = null;
+    try testing.expect(!Server.earlyDataAllowed(0, true, missing_h3, true, .{ .qpack_max_table_capacity = 4096, .qpack_blocked_streams = 16 }));
 }
