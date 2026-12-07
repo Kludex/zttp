@@ -1773,6 +1773,7 @@ pub const Connection = struct {
                 s.onResetSent();
                 continue; // no data follows a reset
             }
+            if (s.reset_code != null) continue;
             while (s.pending()) {
                 builder.maybePrependAck(self, space, st, packet_room, now);
                 const probe = s.peek(1) orelse break;
@@ -2535,10 +2536,16 @@ pub const Connection = struct {
         defer frames.deinit(self.gpa);
         const delay = self.encodeAckDelay(space, st, now);
         frame.encodeAckRanges(&frames, self.gpa, &st.recv_ranges, delay) catch return error.OutOfMemory;
-        // An ACK that does not fit the anti-amplification budget is simply deferred
-        // (the ack_pending flag stays set so a later send re-attempts), never fatal.
+        // An ACK that does not fit the anti-amplification budget is deferred until
+        // more received bytes lift the budget. Disarm ack_deadline so nextTimeout()
+        // does not spin on an unsatisfiable expired timer; ack_immediate ensures
+        // the ACK leaves as soon as budget returns.
         _ = self.buildPacket(space, frames.items, false, now) catch |e| switch (e) {
-            error.AmplificationLimited => return,
+            error.AmplificationLimited => {
+                st.ack_deadline = null;
+                st.ack_immediate = true;
+                return;
+            },
             else => return e,
         };
         clearAckPending(st);
@@ -7917,4 +7924,53 @@ test "coalesced multi-stream packet tracks loss and ACK for every stream" {
     defer gpa.free(ack);
     try sender.receiveDatagram(ack, d1 + 3);
     try testing.expectEqual(@as(u32, 0), sender.send_streams.count());
+}
+
+test "reset stream with unsent bytes never emits STREAM data on later flushes" {
+    const gpa = testing.allocator;
+    const dcid = [_]u8{ 0x71, 0x72, 0x73, 0x74 };
+    var sender = try Connection.init(gpa, .server, &dcid);
+    defer sender.deinit();
+    testInstallAppKeys(&sender);
+
+    // Queue bytes lazily, then reset before they are packetized.
+    try sender.sendStreamData(1, "abandoned-tail", false);
+    try sender.resetStream(1, 0x010c);
+    try sender.flushSend(1000);
+    try testing.expectEqual(@as(usize, 1), sender.datagramLengths().len);
+    try expectFirstQueuedAppFrameTag(&sender, .reset_stream);
+    sender.clearSend();
+
+    // A second flush before the RESET_STREAM is ACKed must emit nothing.
+    try sender.flushSend(2000);
+    try testing.expectEqual(@as(usize, 0), sender.datagramLengths().len);
+    try testing.expect(!sender.hasPendingSend());
+}
+
+test "anti-amplification-blocked delayed ACK disarms ack_deadline instead of spinning" {
+    const gpa = testing.allocator;
+    const dcid = [_]u8{ 0x81, 0x82, 0x83, 0x84 };
+    var server = try Connection.init(gpa, .server, &dcid);
+    defer server.deinit();
+    testInstallAppKeys(&server);
+    server.address_validated = false;
+
+    const ping = [_]u8{0x01} ++ [_]u8{0x00} ** 19;
+    const p0 = try testBuildApp(gpa, &dcid, 0, &ping);
+    defer gpa.free(p0);
+    try server.receiveDatagram(p0, 1000);
+    // Exhaust the 3x anti-amplification budget before the delayed ACK timer fires.
+    server.sent_bytes = server.recv_bytes * 3;
+    const deadline = server.nextTimeout().?;
+    try server.onTimeout(deadline);
+    try testing.expectEqual(@as(usize, 0), server.datagramLengths().len);
+    // nextTimeout must not stay stuck at the expired ACK deadline.
+    if (server.nextTimeout()) |next| try testing.expect(next > deadline);
+    try testing.expect(server.spaces[@intFromEnum(Space.application)].ack_immediate);
+
+    // Once new received bytes lift the budget, flushSend emits the deferred ACK.
+    server.recv_bytes += 1200;
+    try server.flushSend(deadline + 100);
+    try testing.expectEqual(@as(usize, 1), server.datagramLengths().len);
+    try expectFirstQueuedAppFrameTag(&server, .ack);
 }

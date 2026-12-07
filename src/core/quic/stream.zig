@@ -340,8 +340,10 @@ pub const SendStream = struct {
     }
 
     /// Whether anything still needs to leave: a lost range, an owed FIN, or new
-    /// bytes past the cursor.
+    /// bytes past the cursor. A reset stream abandons its unsent tail and never
+    /// emits further STREAM frames (RFC 9000 19.4).
     pub fn pending(self: *const SendStream) bool {
+        if (self.reset_code != null) return false;
         if (self.lost.items.len > 0 or self.fin_lost) return true;
         if (self.sent < self.end()) return true;
         return self.finOwedAtEnd();
@@ -351,6 +353,7 @@ pub const SendStream = struct {
     /// This excludes retained unacked bytes and lost retransmit ranges; it is the
     /// queued body pressure an upper layer can surface to integrators.
     pub fn pendingNewBytes(self: *const SendStream) usize {
+        if (self.reset_code != null) return 0;
         if (self.sent >= self.end()) return 0;
         return @intCast(self.end() - self.sent);
     }
