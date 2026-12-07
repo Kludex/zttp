@@ -2886,8 +2886,8 @@ pub const Connection = struct {
                 // 0-RTT packets are acknowledged as soon as 1-RTT send keys exist.
                 st.ack_immediate = true;
             } else {
-                if ((prev_largest != null and opened.pn < prev_largest.?) or st.recv_ranges.ranges.items.len > 1) {
-                    st.ack_immediate = true;
+                if (prev_largest) |prev| {
+                    if (opened.pn < prev or opened.pn > prev + 1) st.ack_immediate = true;
                 }
                 if (st.ack_deadline == null) {
                     st.ack_deadline = std.math.add(u64, context.now, self.localAckDelayUs()) catch std.math.maxInt(u64);
@@ -7795,6 +7795,23 @@ test "delayed ACK waits for 2 packets, piggybacks on data, or fires on max_ack_d
         rest = rest[d.len..];
     }
     try testing.expect(saw_ack and saw_stream);
+    conn.clearSend();
+
+    // 4. A skipped packet triggers an immediate ACK once, but a subsequent
+    //    contiguous packet still respects delayed ACK coalescing.
+    const p5 = try testBuildApp(gpa, &dcid, 5, &ping); // skips pn 4
+    defer gpa.free(p5);
+    try conn.receiveDatagram(p5, 70_000);
+    try conn.flushSend(70_100);
+    try testing.expectEqual(@as(usize, 1), conn.datagramLengths().len);
+    try expectFirstQueuedAppFrameTag(&conn, .ack);
+    conn.clearSend();
+
+    const p6 = try testBuildApp(gpa, &dcid, 6, &ping); // contiguous after 5
+    defer gpa.free(p6);
+    try conn.receiveDatagram(p6, 70_200);
+    try conn.flushSend(70_300);
+    try testing.expectEqual(@as(usize, 0), conn.datagramLengths().len);
 }
 
 test "coalesced multi-stream packet tracks loss and ACK for every stream" {
