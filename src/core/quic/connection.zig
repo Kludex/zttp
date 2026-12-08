@@ -1493,7 +1493,13 @@ pub const Connection = struct {
             const previous_path = self.current_path_token;
             if (entry.value_ptr.path_token) |pt| self.current_path_token = pt;
             defer self.current_path_token = previous_path;
-            const pn = try self.buildPacket(space, pf.items, true, now);
+            const pn = self.buildPacket(space, pf.items, true, now) catch |e| switch (e) {
+                error.AmplificationLimited => {
+                    if (entry.value_ptr.path_token != null and entry.value_ptr.path_token != self.default_path_token) continue;
+                    return e;
+                },
+                else => return e,
+            };
             self.path_challenge_inflight.putAssumeCapacity(pn, token);
             entry.value_ptr.in_flight = true;
         }
@@ -1623,9 +1629,14 @@ pub const Connection = struct {
 
             fn flush(b: *@This(), conn: *Connection, sp: Space, sp_st: *SpaceState, ts: u64) Error!void {
                 if (b.frames.items.len == 0) return;
-                if (b.ack_eliciting) {
-                    while (b.frames.items.len < 20) b.frames.appendAssumeCapacity(0x00);
+                if (!b.ack_eliciting) {
+                    // Never flush a lone staged ACK from the builder; standalone ACKs are
+                    // gated by ackDue() at the end of flushSend.
+                    b.frames.clearRetainingCapacity();
+                    b.ack_included = false;
+                    return;
                 }
+                while (b.frames.items.len < 20) b.frames.appendAssumeCapacity(0x00);
                 var batch: StreamSentBatch = .{};
                 errdefer batch.deinit(conn.gpa);
                 for (0..b.stream_len) |idx| {
@@ -1640,7 +1651,13 @@ pub const Connection = struct {
                 if (batch.len > 0) {
                     sp_st.stream_sent.ensureUnusedCapacity(conn.gpa, 1) catch return error.OutOfMemory;
                 }
-                const pn = try conn.buildPacket(sp, b.frames.items, b.ack_eliciting, ts);
+                const pn = conn.buildPacket(sp, b.frames.items, b.ack_eliciting, ts) catch |e| switch (e) {
+                    error.AmplificationLimited => {
+                        if (ackDue(sp_st, ts)) try conn.sendAck(sp, ts);
+                        return e;
+                    },
+                    else => return e,
+                };
                 if (batch.len > 0) {
                     sp_st.stream_sent.putAssumeCapacity(pn, batch);
                 }
@@ -1736,12 +1753,6 @@ pub const Connection = struct {
             }
         }
 
-        // PATH_CHALLENGE frames owed for path validation (RFC 9000 8.2), retained
-        // until the peer returns the exact data in PATH_RESPONSE. An ACK only proves
-        // delivery, not validation, so it clears the packet-number bookkeeping but
-        // does not remove the pending challenge.
-        try self.flushPathChallenges(space, now);
-
         var stack_stream_ids: [64]u64 = undefined;
         const stream_count = self.send_streams.count();
         const stream_ids = if (stream_count <= stack_stream_ids.len)
@@ -1795,7 +1806,7 @@ pub const Connection = struct {
                     const stream_credit = sw.available();
                     if (conn_credit == 0) self.queueDataBlocked(self.conn_send_window.limit);
                     if (stream_credit == 0) try self.queueStreamDataBlocked(id, sw.limit);
-                    const cc_credit = self.cc.available() -| builder.staged_new_bytes;
+                    const cc_credit = self.cc.available() -| builder.frames.items.len;
                     const credit = @min(@min(conn_credit, stream_credit), cc_credit);
                     if (credit == 0) break;
                     if (chunk.data.len > credit) chunk = s.peek(@intCast(credit)).?;
@@ -1827,6 +1838,7 @@ pub const Connection = struct {
             }
         }
         try builder.flush(self, space, st, now);
+        try self.flushPathChallenges(space, now);
         try self.emitPendingBlockedFrames(space, now);
 
         // STOP_SENDING frames owed to peers (RFC 9000 19.5): one per packet, recorded
@@ -7876,7 +7888,11 @@ test "delayed ACK waits for 2 packets, piggybacks on data, or fires on max_ack_d
     try conn.flushSend(70_300);
     try testing.expectEqual(@as(usize, 0), conn.datagramLengths().len);
 
-    // 5. A gapped ACK is still piggybacked onto outgoing STREAM data (1 packet, not 2).
+    // 5. A newly skipped packet with queued STREAM data piggybacks the gapped ACK
+    //    into the same datagram instead of emitting a separate ACK packet.
+    const p8 = try testBuildApp(gpa, &dcid, 8, &ping); // skips pn 7
+    defer gpa.free(p8);
+    try conn.receiveDatagram(p8, 70_350);
     try conn.sendStreamData(5, "gap-reply", true);
     try conn.flushSend(70_400);
     try testing.expectEqual(@as(usize, 1), conn.datagramLengths().len);
@@ -7918,6 +7934,26 @@ test "coalesced multi-stream packet tracks loss and ACK for every stream" {
     try sender.onTimeout(d1 + 1);
     try sender.flushSend(d1 + 2);
     try testing.expectEqual(@as(usize, 1), sender.datagramLengths().len);
+    const probe = try decodeQueuedAppFrame(&sender, 0);
+    defer gpa.free(probe.work);
+    defer gpa.free(probe.plaintext);
+    var probe_rest = probe.payload;
+    var seen_streams: [5]u64 = undefined;
+    var seen_count: usize = 0;
+    while (probe_rest.len > 0) {
+        const d = try frame.decode(probe_rest);
+        if (d.frame == .stream) {
+            try testing.expect(d.frame.stream.fin);
+            try testing.expectEqual(@as(u64, 0), d.frame.stream.offset);
+            try testing.expect(d.frame.stream.data.len >= 2);
+            seen_streams[seen_count] = d.frame.stream.stream_id;
+            seen_count += 1;
+        }
+        probe_rest = probe_rest[d.len..];
+    }
+    try testing.expectEqual(@as(usize, 5), seen_count);
+    std.mem.sort(u64, &seen_streams, {}, std.sort.asc(u64));
+    try testing.expectEqualSlices(u64, &[_]u64{ 1, 3, 5, 7, 11 }, &seen_streams);
 
     // ACKing pn 0 acknowledges and reclaims all 5 finished streams.
     const ack = try buildAppAck(gpa, &dcid, 0, 0, 0);
