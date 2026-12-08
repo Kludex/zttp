@@ -5355,6 +5355,54 @@ test "an ignored uni stream finished by a separate FIN is still reclaimed" {
     try testing.expectEqual(@as(u32, 0), h3.uni_streams.count());
 }
 
+test "client emits RstStream (not EndOfMessage) when peer resets stream after HEADERS" {
+    const gpa = testing.allocator;
+    const dcid = [_]u8{ 0xa1, 0xa2, 0xa3, 0xa4 };
+    var qc = try quic_conn.Connection.init(gpa, .client, &dcid);
+    defer qc.deinit();
+    quic_conn.test_support.installAppKeys(&qc);
+    var h3 = Connection.init(gpa, &qc);
+    defer h3.deinit();
+    h3.peer_settings = .{};
+
+    const sid = try h3.sendRequest("GET", "/", "https", "example.test", &.{}, true);
+
+    var sec: std.ArrayList(u8) = .empty;
+    defer sec.deinit(gpa);
+    try qpack_enc.encode(&sec, gpa, &.{
+        .{ .name = ":status", .value = "200" },
+        .{ .name = "content-length", .value = "100" },
+    });
+    var hdr_frame: std.ArrayListUnmanaged(u8) = .empty;
+    defer hdr_frame.deinit(gpa);
+    try h3_frame.append(&hdr_frame, gpa, .headers, sec.items);
+
+    var sframe: std.ArrayListUnmanaged(u8) = .empty;
+    defer sframe.deinit(gpa);
+    try quic_frame.encodeStream(&sframe, gpa, sid, 0, hdr_frame.items, false);
+    const dg1 = try quic_conn.test_support.buildApp(gpa, &dcid, 0, sframe.items);
+    defer gpa.free(dg1);
+    try qc.receiveDatagram(dg1, 1000);
+    try h3.pumpStreams(qc.changedStreamIds());
+
+    var rframe: std.ArrayListUnmanaged(u8) = .empty;
+    defer rframe.deinit(gpa);
+    try quic_frame.encodeResetStream(&rframe, gpa, sid, 0x010c, hdr_frame.items.len);
+    const dg2 = try quic_conn.test_support.buildApp(gpa, &dcid, 1, rframe.items);
+    defer gpa.free(dg2);
+    try qc.receiveDatagram(dg2, 2000);
+    try h3.pumpStreams(qc.changedStreamIds());
+
+    const ev1 = h3.nextEvent();
+    try testing.expectEqual(@as(std.meta.Tag(H3Event), .response), std.meta.activeTag(ev1));
+    try testing.expectEqual(@as(u16, 200), ev1.response.status_code);
+    const ev2 = h3.nextEvent();
+    try testing.expectEqual(@as(std.meta.Tag(H3Event), .rst_stream), std.meta.activeTag(ev2));
+    try testing.expectEqual(sid, ev2.rst_stream.stream_id);
+    try testing.expectEqual(@as(u64, 0x010c), ev2.rst_stream.error_code);
+    try testing.expectEqual(@as(std.meta.Tag(H3Event), .need_data), std.meta.activeTag(h3.nextEvent()));
+}
+
 test "client sendRequest returns StreamLimitError and canOpenStream tracks bidi limit" {
     const gpa = testing.allocator;
     const dcid = [_]u8{ 0xb1, 0xb2, 0xb3, 0xb4 };
