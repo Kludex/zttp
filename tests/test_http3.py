@@ -2023,3 +2023,25 @@ def test_http3_many_sequential_requests_on_one_connection() -> None:
         transfer(server, client, now)
         statuses = [e.status_code for e in drain_events(client) if isinstance(e, zttp.Response)]
         assert statuses == [200], (i, statuses)
+
+
+def test_http3_client_emits_rst_stream_when_peer_resets_after_headers() -> None:
+    client, server = handshake_pair()
+
+    client.send_request(b"GET", b"/abort", b"3", [(b"host", b"example.test")]).end_message()
+    assert transfer(client, server, 5000)
+
+    req = next(e for e in drain_events(server) if isinstance(e, zttp.Request))
+    rs = server.stream(req.stream_id)
+    rs.send_response(200, [(b"content-length", b"100")])
+    assert transfer(server, client, 6000)
+    rs.reset(0x010C)
+    assert transfer(server, client, 7000)
+
+    events = drain_events(client)
+    assert any(isinstance(e, zttp.Response) and e.status_code == 200 for e in events)
+    rsts = [e for e in events if isinstance(e, zttp.RstStream)]
+    assert len(rsts) == 1
+    assert rsts[0].stream_id == req.stream_id
+    assert rsts[0].error_code == 0x010C
+    assert not any(isinstance(e, zttp.EndOfMessage) for e in events)
