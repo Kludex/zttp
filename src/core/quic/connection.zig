@@ -2980,7 +2980,7 @@ pub const Connection = struct {
         }
         self.resetIdleTimer(context.now);
 
-        if (space == .application and st.send_keys != null) {
+        if (space == .application) {
             if (prev_largest) |prev| {
                 if (opened.pn < prev or opened.pn > prev + 1) st.ack_gap_unreported = true;
             }
