@@ -121,6 +121,7 @@ const SpaceState = struct {
     crypto_send: stream.SendStream,
     ack_pending: bool = false,
     ack_immediate: bool = false,
+    ack_gap_unreported: bool = false,
     ack_eliciting_since_ack: u32 = 0,
     ack_deadline: ?u64 = null,
     largest_recv_time: u64 = 0,
@@ -1534,6 +1535,7 @@ pub const Connection = struct {
     fn clearAckPending(st: *SpaceState) void {
         st.ack_pending = false;
         st.ack_immediate = false;
+        st.ack_gap_unreported = false;
         st.ack_eliciting_since_ack = 0;
         st.ack_deadline = null;
     }
@@ -2955,6 +2957,10 @@ pub const Connection = struct {
         // (RFC 9000 8.1).
         if (space == .handshake) self.validateCurrentPath();
 
+        const non_default_path = self.current_path_token != null and
+            self.default_path_token != null and
+            self.current_path_token.? != self.default_path_token.?;
+
         st.recv_ranges.ensureCanAdd(self.gpa, opened.pn) catch return error.OutOfMemory;
         const ack_eliciting = self.dispatchFrames(opened.payload, space, long, context.now) catch |err| {
             if (err == error.OutOfMemory) {
@@ -2974,12 +2980,15 @@ pub const Connection = struct {
         }
         self.resetIdleTimer(context.now);
 
+        if (space == .application and st.send_keys != null) {
+            if (prev_largest) |prev| {
+                if (opened.pn < prev or opened.pn > prev + 1) st.ack_gap_unreported = true;
+            }
+        }
+
         if (ack_eliciting) {
             st.ack_pending = true;
             st.ack_eliciting_since_ack +|= 1;
-            const non_default_path = self.current_path_token != null and
-                self.default_path_token != null and
-                self.current_path_token.? != self.default_path_token.?;
             if (space != .application or non_default_path) {
                 // Initial/Handshake spaces and non-default migration paths ACK immediately (RFC 9000 13.2.1, 9.3).
                 try self.sendAck(space, context.now);
@@ -2987,13 +2996,14 @@ pub const Connection = struct {
                 // 0-RTT packets are acknowledged as soon as 1-RTT send keys exist.
                 st.ack_immediate = true;
             } else {
-                if (prev_largest) |prev| {
-                    if (opened.pn < prev or opened.pn > prev + 1) st.ack_immediate = true;
-                }
+                if (st.ack_gap_unreported) st.ack_immediate = true;
                 if (st.ack_deadline == null) {
                     st.ack_deadline = std.math.add(u64, context.now, self.localAckDelayUs()) catch std.math.maxInt(u64);
                 }
             }
+        } else if (space != .application and st.ack_pending) {
+            // Retry a deferred Initial/Handshake ACK when a non-ack-eliciting packet raises amplification credit.
+            try self.sendAck(space, context.now);
         }
     }
 
@@ -7936,6 +7946,23 @@ test "delayed ACK waits for 2 packets, piggybacks on data, or fires on max_ack_d
         gap_rest = gap_rest[d.len..];
     }
     try testing.expect(gap_ack and gap_stream);
+    conn.clearSend();
+
+    // 6. An ACK-only packet creating a gap does not emit an ACK by itself,
+    //    but a subsequent contiguous ack-eliciting packet reports that gap immediately.
+    const pad_only = [_]u8{0x00} ** 20;
+    const p10 = try testBuildApp(gpa, &dcid, 10, &pad_only); // skips pn 9, non-ack-eliciting
+    defer gpa.free(p10);
+    try conn.receiveDatagram(p10, 80_000);
+    try conn.flushSend(80_100);
+    try testing.expectEqual(@as(usize, 0), conn.datagramLengths().len);
+
+    const p11 = try testBuildApp(gpa, &dcid, 11, &ping); // contiguous after 10, ack-eliciting
+    defer gpa.free(p11);
+    try conn.receiveDatagram(p11, 80_200);
+    try conn.flushSend(80_300);
+    try testing.expectEqual(@as(usize, 1), conn.datagramLengths().len);
+    try expectFirstQueuedAppFrameTag(&conn, .ack);
 }
 
 test "coalesced multi-stream packet tracks loss and ACK for every stream" {
