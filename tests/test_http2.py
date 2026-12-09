@@ -1362,3 +1362,39 @@ def test_h2_trailers_require_final_response_headers(informational: bool) -> None
     events = list(drain_h2(client))
     assert [e.status_code for e in events if isinstance(e, zttp.Response)] == [200]
     assert [e.trailers for e in events if isinstance(e, zttp.EndOfMessage)] == [[(b"x-result", b"ok")]]
+
+
+def test_h2_send_request_end_stream_and_mixed_case_headers() -> None:
+    client = zttp.Connection(zttp.CLIENT, protocol=zttp.HTTP2)
+    stream = client.send_request(
+        b"GET",
+        b"/ergo",
+        b"2",
+        [(b"Host", b"example.com"), (b"User-Agent", b"httpx2/1.0")],
+        end_stream=True,
+    )
+    assert stream.stream_id == 1
+
+    server = zttp.Connection(zttp.SERVER, protocol=zttp.HTTP2)
+    server.receive_data(client.data_to_send())
+    events = list(drain_h2(server))
+    req = next(e for e in events if isinstance(e, zttp.Request))
+    assert req.end_stream is True
+    assert (b"user-agent", b"httpx2/1.0") in req.headers
+
+    with pytest.raises(zttp.LocalProtocolError, match="content-length"):
+        client.send_request(
+            b"POST",
+            b"/bad",
+            b"2",
+            [(b"host", b"example.com"), (b"content-length", b"5")],
+            end_stream=True,
+        )
+    with pytest.raises(zttp.LocalProtocolError, match="content-length"):
+        client.send_request(
+            b"POST",
+            b"/bad-cl",
+            b"2",
+            [(b"host", b"example.com"), (b"content-length", b"abc")],
+            end_stream=True,
+        )

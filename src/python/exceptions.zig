@@ -12,6 +12,7 @@ const H3Error = core.h3.connection.Error;
 pub var ProtocolError: py.Object = null;
 pub var RemoteProtocolError: py.Object = null;
 pub var LocalProtocolError: py.Object = null;
+pub var StreamLimitError: py.Object = null;
 
 pub fn register(module: py.Object) bool {
     ProtocolError = py.newException("zttp.ProtocolError", null);
@@ -21,10 +22,13 @@ pub fn register(module: py.Object) bool {
     if (RemoteProtocolError == null) return false;
     LocalProtocolError = py.newException("zttp.LocalProtocolError", ProtocolError);
     if (LocalProtocolError == null) return false;
+    StreamLimitError = py.newException("zttp.StreamLimitError", LocalProtocolError);
+    if (StreamLimitError == null) return false;
 
     _ = c.PyModule_AddObjectRef(module, "ProtocolError", ProtocolError);
     _ = c.PyModule_AddObjectRef(module, "RemoteProtocolError", RemoteProtocolError);
     _ = c.PyModule_AddObjectRef(module, "LocalProtocolError", LocalProtocolError);
+    _ = c.PyModule_AddObjectRef(module, "StreamLimitError", StreamLimitError);
     return true;
 }
 
@@ -83,6 +87,7 @@ pub fn raiseH3(e: H3Error) py.Object {
     return switch (e) {
         error.OutOfMemory => c.PyErr_NoMemory(),
         error.H3Error => py.raise(RemoteProtocolError, "HTTP/3 protocol error"),
+        error.StreamLimitError => py.raise(StreamLimitError, "QUIC stream limit exceeded"),
         error.EventQueueFull => py.raise(
             LocalProtocolError,
             "drain pending HTTP/3 events before receiving more data",

@@ -2045,3 +2045,64 @@ def test_http3_client_emits_rst_stream_when_peer_resets_after_headers() -> None:
     assert rsts[0].stream_id == req.stream_id
     assert rsts[0].error_code == 0x010C
     assert not any(isinstance(e, zttp.EndOfMessage) for e in events)
+
+
+def test_http3_client_ergonomics_handshake_end_stream_limits_and_headers() -> None:
+    server_config = SERVER_CONFIG.copy()
+    server_config["transport_params"] = zttp.QuicTransportParameters(
+        initial_max_data=1048576,
+        initial_max_streams_bidi=1,
+        initial_max_streams_uni=8,
+        initial_max_stream_data_bidi_remote=262144,
+        initial_max_stream_data_uni=262144,
+    )
+    client = zttp.Connection(zttp.CLIENT, protocol=zttp.HTTP3, **CLIENT_CONFIG)
+    server = zttp.Connection(zttp.SERVER, protocol=zttp.HTTP3, **server_config)
+
+    assert client.handshake_complete() is False
+    assert server.handshake_complete() is False
+    assert server.can_open_stream() is False
+
+    assert transfer(client, server, 1000)
+    assert transfer(server, client, 2000)
+    # Client completes handshake before receiving peer SETTINGS (server has not called initiate_connection).
+    assert client.handshake_complete() is True
+    assert client.peer_settings() is None
+    assert client.can_open_stream() is True
+
+    assert transfer(client, server, 3000)
+    assert server.handshake_complete() is True
+    assert server.can_open_stream() is False
+
+    # Mixed-case header names (including >512 bytes to exercise heap normalization) and end_stream=True.
+    long_headers = [(f"X-Custom-{i:02d}".encode(), b"v") for i in range(50)]
+    stream = client.send_request(
+        b"GET",
+        b"/ergo",
+        b"3",
+        [(b"Host", b"example.test"), (b"User-Agent", b"httpx2/1.0"), *long_headers],
+        end_stream=True,
+    )
+    assert stream.stream_id == 0
+    assert client.can_open_stream() is False
+    assert issubclass(zttp.StreamLimitError, zttp.LocalProtocolError)
+    with pytest.raises(zttp.StreamLimitError):
+        client.send_request(b"GET", b"/second", b"3", [(b"host", b"example.test")], end_stream=True)
+
+    assert transfer(client, server, 4000)
+    req = next(e for e in drain_events(server) if isinstance(e, zttp.Request))
+    assert req.end_stream is True
+    assert (b"user-agent", b"httpx2/1.0") in req.headers
+    assert (b"x-custom-49", b"v") in req.headers
+
+    # Server finishes stream 0 and grants MAX_STREAMS -> client can open stream 4.
+    server.stream(req.stream_id).send_response(200, [(b"content-length", b"0")], end_stream=True)
+    assert transfer(server, client, 5000)
+    drain_events(client)
+    assert client.can_open_stream() is True
+
+    # After server sends GOAWAY(4), client reports can_open_stream() is False.
+    server.shutdown(4)
+    assert transfer(server, client, 6000)
+    drain_events(client)
+    assert client.can_open_stream() is False
