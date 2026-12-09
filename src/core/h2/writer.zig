@@ -6,6 +6,7 @@
 //! its output back through a Connection.
 
 const std = @import("std");
+const ascii = @import("../ascii.zig");
 const constants = @import("constants.zig");
 const frame_mod = @import("frame.zig");
 const encoder = @import("hpack/encoder.zig");
@@ -24,6 +25,8 @@ pub const WriteError = error{
     LocalProtocol,
     /// A header name/value contained a forbidden byte (CR/LF/NUL or uppercase).
     InvalidField,
+    /// A request with `end_stream` set carried a malformed or nonzero content-length.
+    InvalidContentLength,
     OutOfMemory,
 };
 
@@ -113,14 +116,23 @@ pub const Writer = struct {
     }
 
     /// Serialize a request head (client role). The pseudo-headers are emitted
-    /// first, in the canonical order, then the regular headers. Allocates a new
-    /// odd stream id and returns it. `end_stream` marks a bodyless request.
+    /// first, in the canonical order, then the regular headers. Allocates and
+    /// returns a new odd stream id. `end_stream` marks a bodyless request and
+    /// rejects a malformed or nonzero `content-length`.
     pub fn sendRequest(self: *Writer, method: []const u8, target: []const u8, scheme: []const u8, authority: []const u8, headers: []const Header, end_stream: bool) WriteError!u32 {
         if (self.role != .client) return error.LocalProtocol; // only a client opens request streams
         const id = self.next_local_id;
         // Stream ids are 31-bit; once exhausted the connection must be replaced
         // (RFC 9113 5.1.1), not wrap around and reuse an id.
         if (id > @as(u32, @intCast(constants.MAX_WINDOW_SIZE))) return error.LocalProtocol;
+        if (end_stream) {
+            for (headers) |h| {
+                if (std.mem.eql(u8, h.name, "content-length")) {
+                    const cl = ascii.parseDecimal(u64, h.value) orelse return error.InvalidContentLength;
+                    if (cl != 0) return error.InvalidContentLength;
+                }
+            }
+        }
         self.next_local_id += 2;
         const pseudo = [_]Header{
             .{ .name = ":method", .value = method },

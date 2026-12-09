@@ -30,6 +30,8 @@ const H3Event = events.H3Event;
 pub const Error = error{
     /// A connection-fatal HTTP/3 error (RFC 9114 7): the connection is closed.
     H3Error,
+    /// Opening a new client request stream exceeded the peer's QUIC stream limit.
+    StreamLimitError,
     /// Internal signal: a QPACK field section is waiting for more encoder-stream
     /// inserts and has been stored on the stream for later retry.
     Blocked,
@@ -1451,6 +1453,18 @@ pub const Connection = struct {
         try self.streamSend(id, frame.items, false);
     }
 
+    /// Whether the client can open another request stream without exceeding
+    /// the peer's QUIC bidirectional stream limit or a received GOAWAY.
+    pub fn canOpenStream(self: *const Connection) bool {
+        if (self.qc.role != .client) return false;
+        const id = self.next_request_stream_id;
+        if (id > varint.MAX) return false;
+        if (self.goaway_recv) |limit| {
+            if (id >= limit) return false;
+        }
+        return self.qc.canOpenStream(id);
+    }
+
     /// Send a request head from a client, opening the next client-initiated
     /// bidirectional stream. `end_stream` marks a bodyless request; otherwise body
     /// DATA follows via `sendData` and `endStream`.
@@ -1508,6 +1522,11 @@ pub const Connection = struct {
         }
 
         if ((self.send_state.get(id) orelse .idle) != .idle) return error.H3Error;
+        if (self.qc.closed or self.qc.receive_failure != null) return error.H3Error;
+        if (!self.qc.canOpenStream(id)) {
+            self.qc.noteBidiStreamBlocked();
+            return error.StreamLimitError;
+        }
         try self.initiateControl();
         // Reserved before encoding, so recording the state after queuing HEADERS cannot fail.
         self.send_state.ensureUnusedCapacity(self.gpa, 1) catch return error.OutOfMemory;
@@ -5382,4 +5401,20 @@ test "client emits RstStream (not EndOfMessage) when peer resets stream after HE
     try testing.expectEqual(sid, ev2.rst_stream.stream_id);
     try testing.expectEqual(@as(u64, 0x010c), ev2.rst_stream.error_code);
     try testing.expectEqual(@as(std.meta.Tag(H3Event), .need_data), std.meta.activeTag(h3.nextEvent()));
+}
+
+test "client sendRequest returns StreamLimitError and canOpenStream tracks bidi limit" {
+    const gpa = testing.allocator;
+    const dcid = [_]u8{ 0xb1, 0xb2, 0xb3, 0xb4 };
+    var qc = try quic_conn.Connection.init(gpa, .client, &dcid);
+    defer qc.deinit();
+    quic_conn.test_support.installAppKeys(&qc);
+    qc.local_bidi_streams = @import("../quic/flow.zig").StreamLimit.init(1);
+    var h3 = Connection.init(gpa, &qc);
+    defer h3.deinit();
+
+    try testing.expect(h3.canOpenStream());
+    _ = try h3.sendRequest("GET", "/a", "https", "example.test", &.{}, true);
+    try testing.expect(!h3.canOpenStream());
+    try testing.expectError(error.StreamLimitError, h3.sendRequest("GET", "/b", "https", "example.test", &.{}, true));
 }

@@ -1325,6 +1325,32 @@ pub const Connection = struct {
         }
     }
 
+    pub fn canOpenStream(self: *const Connection, id: u64) bool {
+        if (self.closed or self.receive_failure != null) return false;
+        if (self.isPeerInitiated(id)) return true;
+        const idx = id >> 2;
+        return if (stream.StreamType.of(id).isUni())
+            idx < self.local_uni_streams.max
+        else
+            idx < self.local_bidi_streams.max;
+    }
+
+    pub fn noteBidiStreamBlocked(self: *Connection) void {
+        self.queueStreamsBlocked(true, self.local_bidi_streams.max);
+    }
+
+    /// Whether the QUIC TLS handshake has completed (RFC 9001 4.1.1): 1-RTT
+    /// keys are installed on a client once the server's handshake flight is
+    /// verified, or the server has verified the client's Finished.
+    pub fn handshakeComplete(self: *const Connection) bool {
+        if (self.role == .client) {
+            const has_app_keys = self.spaces[@intFromEnum(Space.application)].send_keys != null;
+            if (self.tls_client) |*tc| return tc.state == .complete and has_app_keys;
+            return has_app_keys;
+        }
+        return self.handshake_confirmed;
+    }
+
     fn checkLocalStreamLimit(self: *Connection, id: u64) Error!void {
         if (self.isPeerInitiated(id)) return;
         const st = stream.StreamType.of(id);
