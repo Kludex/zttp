@@ -55,7 +55,34 @@ const OID_PRIME256V1 = [_]u8{ 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07 };
 const OID_SECP384R1 = [_]u8{ 0x2b, 0x81, 0x04, 0x00, 0x22 };
 const OID_RSA_ENCRYPTION = [_]u8{ 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01 };
 const OID_RSASSA_PSS = [_]u8{ 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0a };
+const OID_MGF1 = [_]u8{ 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x08 };
+const OID_SHA256 = [_]u8{ 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01 };
+const OID_SHA384 = [_]u8{ 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02 };
+const OID_SHA512 = [_]u8{ 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03 };
 const OID_ED25519 = [_]u8{ 0x2b, 0x65, 0x70 };
+
+pub const PssHash = enum {
+    sha256,
+    sha384,
+    sha512,
+
+    fn digestLen(self: PssHash) usize {
+        return switch (self) {
+            .sha256 => 32,
+            .sha384 => 48,
+            .sha512 => 64,
+        };
+    }
+
+    fn fromScheme(scheme: u16) ?PssHash {
+        return switch (scheme) {
+            SCHEME_RSA_PSS_RSAE_SHA256, SCHEME_RSA_PSS_PSS_SHA256 => .sha256,
+            SCHEME_RSA_PSS_RSAE_SHA384, SCHEME_RSA_PSS_PSS_SHA384 => .sha384,
+            SCHEME_RSA_PSS_RSAE_SHA512, SCHEME_RSA_PSS_PSS_SHA512 => .sha512,
+            else => null,
+        };
+    }
+};
 
 pub const PublicKey = union(enum) {
     ecdsa_p256: []const u8,
@@ -65,6 +92,7 @@ pub const PublicKey = union(enum) {
         modulus: []const u8,
         exponent: []const u8,
         pss_only: bool,
+        pss_hash: ?PssHash = null,
     },
 };
 
@@ -160,6 +188,9 @@ pub fn verifyCertificateVerify(
                 scheme == SCHEME_RSA_PSS_PSS_SHA384 or
                 scheme == SCHEME_RSA_PSS_PSS_SHA512;
             if (rsa_key.pss_only != is_pss_scheme) return error.SignatureSchemeMismatch;
+            if (rsa_key.pss_hash) |required_hash| {
+                if (PssHash.fromScheme(scheme) != required_hash) return error.SignatureSchemeMismatch;
+            }
             try verifyRsaPss(scheme, rsa_key.modulus, rsa_key.exponent, &msg, signature);
         },
         else => return error.UnsupportedSignatureScheme,
@@ -296,6 +327,15 @@ fn parseSpki(spki_content: []const u8) !PublicKey {
     const is_rsa_enc = std.mem.eql(u8, algo_oid.content, &OID_RSA_ENCRYPTION);
     const is_rsa_pss = std.mem.eql(u8, algo_oid.content, &OID_RSASSA_PSS);
     if (is_rsa_enc or is_rsa_pss) {
+        var pss_hash: ?PssHash = null;
+        if (is_rsa_enc and algo.pos < algo_seq.content.len) {
+            const null_el = algo.expect(0x05) catch return error.UnsupportedCertificate;
+            if (null_el.content.len != 0 or algo.pos != algo_seq.content.len) return error.UnsupportedCertificate;
+        } else if (is_rsa_pss and algo.pos < algo_seq.content.len) {
+            const params_el = algo.expect(0x30) catch return error.UnsupportedCertificate;
+            if (algo.pos != algo_seq.content.len) return error.UnsupportedCertificate;
+            pss_hash = parseRsaPssParams(params_el.content) orelse return error.UnsupportedCertificate;
+        }
         var key_reader = DerReader{ .buf = raw_key };
         const rsa_seq = key_reader.expect(0x30) catch return error.UnsupportedCertificate;
         if (key_reader.pos != raw_key.len) return error.UnsupportedCertificate;
@@ -305,10 +345,76 @@ fn parseSpki(spki_content: []const u8) !PublicKey {
         if (rsa_fields.pos != rsa_seq.content.len) return error.UnsupportedCertificate;
         const modulus = trimPositiveDerInt(mod_el.content) orelse return error.UnsupportedCertificate;
         const exponent = trimPositiveDerInt(exp_el.content) orelse return error.UnsupportedCertificate;
-        return .{ .rsa = .{ .modulus = modulus, .exponent = exponent, .pss_only = is_rsa_pss } };
+        return .{ .rsa = .{ .modulus = modulus, .exponent = exponent, .pss_only = is_rsa_pss, .pss_hash = pss_hash } };
     }
 
     return error.UnsupportedCertificate;
+}
+
+fn parseHashAlgorithmIdentifier(der: []const u8) ?PssHash {
+    var seq_r = DerReader{ .buf = der };
+    const seq = seq_r.expect(0x30) catch return null;
+    if (seq_r.pos != der.len) return null;
+    var r = DerReader{ .buf = seq.content };
+    const oid = r.expect(0x06) catch return null;
+    if (r.pos < seq.content.len) {
+        const null_el = r.expect(0x05) catch return null;
+        if (null_el.content.len != 0 or r.pos != seq.content.len) return null;
+    }
+    if (std.mem.eql(u8, oid.content, &OID_SHA256)) return .sha256;
+    if (std.mem.eql(u8, oid.content, &OID_SHA384)) return .sha384;
+    if (std.mem.eql(u8, oid.content, &OID_SHA512)) return .sha512;
+    return null;
+}
+
+/// Parse RSASSA-PSS-params (RFC 8017 A.2.3) in a SubjectPublicKeyInfo and require
+/// TLS 1.3-compatible SHA-256/384/512 parameters (matching MGF1 hash, saltLength
+/// equal to hash digest length, and trailerField = 1).
+fn parseRsaPssParams(params_content: []const u8) ?PssHash {
+    var r = DerReader{ .buf = params_content };
+    var hash: ?PssHash = null;
+    var mgf_hash: ?PssHash = null;
+    var salt_len: ?usize = null;
+
+    if (r.peekTag() == 0xa0) {
+        const el = r.next() catch return null;
+        hash = parseHashAlgorithmIdentifier(el.content) orelse return null;
+    }
+    if (r.peekTag() == 0xa1) {
+        const el = r.next() catch return null;
+        var mgf_outer = DerReader{ .buf = el.content };
+        const mgf_seq = mgf_outer.expect(0x30) catch return null;
+        if (mgf_outer.pos != el.content.len) return null;
+        var mgf_r = DerReader{ .buf = mgf_seq.content };
+        const mgf_oid = mgf_r.expect(0x06) catch return null;
+        if (!std.mem.eql(u8, mgf_oid.content, &OID_MGF1)) return null;
+        mgf_hash = parseHashAlgorithmIdentifier(mgf_seq.content[mgf_r.pos..]) orelse return null;
+    }
+    if (r.peekTag() == 0xa2) {
+        const el = r.next() catch return null;
+        var int_r = DerReader{ .buf = el.content };
+        const int_el = int_r.expect(0x02) catch return null;
+        if (int_r.pos != el.content.len) return null;
+        const val = trimPositiveDerInt(int_el.content) orelse return null;
+        if (val.len > 2) return null;
+        var s: usize = 0;
+        for (val) |b| s = (s << 8) | b;
+        salt_len = s;
+    }
+    if (r.peekTag() == 0xa3) {
+        const el = r.next() catch return null;
+        var int_r = DerReader{ .buf = el.content };
+        const int_el = int_r.expect(0x02) catch return null;
+        if (int_r.pos != el.content.len) return null;
+        if (int_el.content.len != 1 or int_el.content[0] != 1) return null;
+    }
+    if (r.pos != params_content.len) return null;
+
+    // Default hash in RFC 8017 is SHA-1, which TLS 1.3 forbids for RSASSA-PSS.
+    const h = hash orelse return null;
+    if (mgf_hash != h) return null;
+    if (salt_len != h.digestLen()) return null;
+    return h;
 }
 
 fn trimPositiveDerInt(bytes: []const u8) ?[]const u8 {
@@ -421,6 +527,71 @@ test "verifyCertificateVerify supports ECDSA P-384 and Ed25519 SPKI keys" {
     var bad_ed_sig = ed_sig;
     bad_ed_sig[0] ^= 0xff;
     try testing.expectError(error.InvalidEncoding, verifyCertificateVerify(&ed_spki, SCHEME_ED25519, th, &bad_ed_sig));
+}
+
+test "verifyCertificateVerify supports RSA-PSS SHA-256 and enforces pss_only and PSS parameters" {
+    const th = [_]u8{0xCD} ** 32;
+    const spki_hex =
+        "30820122300d06092a864886f70d01010105000382010f003082010a02820101" ++
+        "00b0d5030621f985892c24fba8cb9a87652ec261e8e6944bc969763856cbe79e" ++
+        "f5ec1de8df477a25df2ff06158c205f99f4a350993b3ec89d91f799de3a24ed0" ++
+        "2c7690551b5da54ae65dd93a37059d5621d94f9487fff84e3617eb8163434e3c" ++
+        "a0fc9d82fe6182f935d99e7e45e50dafa186b704eea8e9a2a7c6d0abbc104ee8" ++
+        "275a2fd1fd0e5cc523fcccadcc53f7d70cff13fe88c7af6f6ec4357abf7c1fab" ++
+        "7aadd88516c8521ed994dbba315506630f34413970d898a637eaa7832753a556" ++
+        "04d66fb84731f2d796c2b9b903989f4419faaa25d2a87e2eca04b43210b1dab6" ++
+        "521802155232cdec65fbb6d43ba5ca0b3e65de717a1d2eb2d62098de19220b19" ++
+        "a30203010001";
+    const sig_hex =
+        "07b796f391fd94691622aa3dd09ddb5992066033734b6ded0c997cb8482e6835" ++
+        "ade22ff5c94766b83a8d224fbd2bfc324826f47c444813ee0590a5065b6c7248" ++
+        "64342d702e2bfb910e725f3973c7f8b6e3ee4b54fdec70369eee1b73b6e67849" ++
+        "13dae26d93575930bc37300c114f1232b5a60a339f8e7544569eb56657a62464" ++
+        "3c21abcf9bfa75676fe611aec245a7120778df13b6be2201f7b2bfedf6c9867e" ++
+        "3b10f593f2592ae670dc8b0a48af9bbc46e07056ee022a683a39baaba98edc5b" ++
+        "8470c65f6e243367fc35f35441f6047e91a48fd4f5aa160ac5befdffb88f40c1" ++
+        "a86d3e5371ea45b5bf0ea84874166813c71bdded138549decb2eca53eed3edca";
+    var spki: [spki_hex.len / 2]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&spki, spki_hex);
+    var sig: [sig_hex.len / 2]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&sig, sig_hex);
+
+    // Valid rsaEncryption + rsa_pss_rsae_sha256.
+    try verifyCertificateVerify(&spki, SCHEME_RSA_PSS_RSAE_SHA256, th, &sig);
+    // rsaEncryption key must reject rsa_pss_pss_* scheme.
+    try testing.expectError(error.SignatureSchemeMismatch, verifyCertificateVerify(&spki, SCHEME_RSA_PSS_PSS_SHA256, th, &sig));
+    // Tampered transcript hash fails verification.
+    try testing.expectError(error.InvalidSignature, verifyCertificateVerify(&spki, SCHEME_RSA_PSS_RSAE_SHA256, [_]u8{0xCE} ** 32, &sig));
+
+    // Swap OID from rsaEncryption (..01) to id-RSASSA-PSS (..0a) with absent params (drop NULL 05 00).
+    // Original header: 30 82 01 22 | 30 0d | 06 09 <oid> | 05 00 | <bitstring>
+    var pss_spki: [spki.len - 2]u8 = undefined;
+    pss_spki[0] = 0x30;
+    pss_spki[1] = 0x82;
+    pss_spki[2] = 0x01;
+    pss_spki[3] = 0x20; // total len reduced by 2
+    pss_spki[4] = 0x30;
+    pss_spki[5] = 0x0b; // algo len reduced by 2
+    @memcpy(pss_spki[6..17], spki[6..17]);
+    pss_spki[16] = 0x0a; // id-RSASSA-PSS
+    @memcpy(pss_spki[17..], spki[19..]);
+
+    // pss_only key rejects RSAE scheme and accepts PSS scheme.
+    try testing.expectError(error.SignatureSchemeMismatch, verifyCertificateVerify(&pss_spki, SCHEME_RSA_PSS_RSAE_SHA256, th, &sig));
+    try verifyCertificateVerify(&pss_spki, SCHEME_RSA_PSS_PSS_SHA256, th, &sig);
+
+    // Parameterized RSASSA-PSS-params with SHA-256 + MGF1(SHA-256) + saltLength=32.
+    const sha256_params = [_]u8{
+        0xa0, 0x0d, 0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, // [0] SHA-256
+        0xa1, 0x1a, 0x30, 0x18, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x08, // [1] MGF1
+        0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, // SHA-256
+        0xa2, 0x03, 0x02, 0x01, 0x20, // [2] saltLength = 32
+    };
+    try testing.expectEqual(@as(?PssHash, .sha256), parseRsaPssParams(&sha256_params));
+    // Wrong saltLength (20 != 32) is rejected.
+    var bad_salt = sha256_params;
+    bad_salt[bad_salt.len - 1] = 20;
+    try testing.expectEqual(@as(?PssHash, null), parseRsaPssParams(&bad_salt));
 }
 
 test "a tampered transcript hash fails verification" {

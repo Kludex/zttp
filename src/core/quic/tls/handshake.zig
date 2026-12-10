@@ -73,6 +73,7 @@ pub const MAX_CERT_CHAIN: usize = 16;
 /// certificate_request_context, empty chains, empty cert_data entries, or
 /// chains longer than `out.len`.
 pub fn certificateChain(body: []const u8, out: [][]const u8) wire.Error!usize {
+    const limit = @min(out.len, MAX_CERT_CHAIN);
     var r = wire.Reader{ .buf = body };
     const ctx = (try r.vector(1)).buf;
     if (ctx.len != 0) return error.EncodingError; // server auth uses empty context
@@ -80,10 +81,14 @@ pub fn certificateChain(body: []const u8, out: [][]const u8) wire.Error!usize {
     try r.expectEnd();
     var count: usize = 0;
     while (list.remaining() != 0) {
-        if (count >= out.len) return error.EncodingError;
+        if (count >= limit) return error.EncodingError;
         const cert = (try list.vector(3)).buf;
         if (cert.len == 0) return error.EncodingError;
-        _ = try list.vector(2); // extensions<0..2^16-1>
+        var extensions = try list.vector(2); // extensions<0..2^16-1>
+        while (extensions.remaining() != 0) {
+            _ = try extensions.readU16();
+            _ = try extensions.vector(2);
+        }
         out[count] = cert;
         count += 1;
     }
@@ -139,4 +144,12 @@ test "certificateChain parses multi-cert chains and rejects invalid framing" {
     // Chain exceeding buffer capacity rejected.
     var one: [1][]const u8 = undefined;
     try testing.expectError(error.EncodingError, certificateChain(&body, &one));
+    // Malformed CertificateEntry extensions (truncated extension header) rejected.
+    const bad_ext = [_]u8{
+        0x00, // empty context
+        0x00, 0x00, 0x08, // certificate_list length = 8
+        0x00, 0x00, 0x02, 0xaa, 0xbb, // 2-byte cert
+        0x00, 0x01, 0xff, // 1-byte truncated extension
+    };
+    try testing.expectError(error.Truncated, certificateChain(&bad_ext, &certs));
 }
