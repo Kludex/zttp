@@ -25,6 +25,18 @@ pub const Error = error{
     OutOfMemory,
 };
 
+pub const CertVerifier = struct {
+    ctx: *anyopaque,
+    verify: *const fn (ctx: *anyopaque, chain: []const []const u8, server_name: ?[]const u8) bool,
+};
+
+pub const CertificateTrust = union(enum) {
+    unconfigured,
+    pinned: [Sha256.digest_length]u8,
+    callback: CertVerifier,
+    insecure,
+};
+
 pub const Config = struct {
     random: [32]u8,
     ephemeral_seed: [32]u8,
@@ -32,6 +44,7 @@ pub const Config = struct {
     alpn: ?[]const u8 = null,
     server_name: ?[]const u8 = null,
     server_certificate: []const u8 = &.{},
+    trust: ?CertificateTrust = null,
     resumption: ?ResumptionPsk = null,
     validation_token: ?[]const u8 = null,
 };
@@ -90,8 +103,9 @@ pub const Client = struct {
     resumption_master_secret: ?[schedule.SECRET_LEN]u8 = null,
     expected_alpn: [255]u8 = [_]u8{0} ** 255,
     expected_alpn_len: u8 = 0,
-    expected_certificate_hash: [Sha256.digest_length]u8 = [_]u8{0} ** Sha256.digest_length,
-    certificate_configured: bool = false,
+    server_name_buf: [255]u8 = [_]u8{0} ** 255,
+    server_name_len: u8 = 0,
+    trust: CertificateTrust = .unconfigured,
 
     pub fn init() Client {
         return .{};
@@ -113,8 +127,22 @@ pub const Client = struct {
         } else {
             self.expected_alpn_len = 0;
         }
-        self.certificate_configured = cfg.server_certificate.len > 0;
-        Sha256.hash(cfg.server_certificate, &self.expected_certificate_hash, .{});
+        if (cfg.server_name) |name| {
+            if (name.len > self.server_name_buf.len) return error.Internal;
+            @memcpy(self.server_name_buf[0..name.len], name);
+            self.server_name_len = @intCast(name.len);
+        } else {
+            self.server_name_len = 0;
+        }
+        if (cfg.trust) |trust| {
+            self.trust = trust;
+        } else if (cfg.server_certificate.len > 0) {
+            var hash: [Sha256.digest_length]u8 = undefined;
+            Sha256.hash(cfg.server_certificate, &hash, .{});
+            self.trust = .{ .pinned = hash };
+        } else {
+            self.trust = .unconfigured;
+        }
         self.transcript.update(out.items[before..]);
         self.early_traffic_secret = if (cfg.resumption) |psk|
             if (psk.early_data) schedule.clientEarlyTrafficSecret(psk.psk, self.transcript.hash()) else null
@@ -150,21 +178,32 @@ pub const Client = struct {
             const selected = ee.alpn orelse return error.BadServerHello;
             if (!std.mem.eql(u8, selected, self.expected_alpn[0..self.expected_alpn_len])) return error.BadServerHello;
         }
-        const cert = handshake.firstCertificate(scanned.cert.body) catch return error.BadServerHello;
-        if (!self.certificate_configured) return error.BadServerHello;
-        var certificate_hash: [Sha256.digest_length]u8 = undefined;
-        Sha256.hash(cert, &certificate_hash, .{});
-        if (!std.crypto.timing_safe.eql([Sha256.digest_length]u8, certificate_hash, self.expected_certificate_hash)) {
-            return error.BadServerHello;
-        }
+        var chain_buf: [handshake.MAX_CERT_CHAIN][]const u8 = undefined;
+        const chain_len = handshake.certificateChain(scanned.cert.body, &chain_buf) catch return error.BadServerHello;
+        const chain = chain_buf[0..chain_len];
 
         self.transcript.update(scanned.ee.raw);
         self.transcript.update(scanned.cert.raw);
 
         const th_for_cv = self.transcript.hash();
         const cv = parseCertificateVerify(scanned.cv.body) catch return error.BadServerHello;
-        const public_sec1 = sign.certificatePublicKeySec1(cert) catch return error.BadServerHello;
-        sign.verify(public_sec1, th_for_cv, cv) catch return error.BadServerHello;
+        sign.verifyCertificateVerify(chain[0], cv.scheme, th_for_cv, cv.signature) catch return error.BadServerHello;
+
+        switch (self.trust) {
+            .unconfigured => return error.BadServerHello,
+            .pinned => |expected_hash| {
+                var certificate_hash: [Sha256.digest_length]u8 = undefined;
+                Sha256.hash(chain[0], &certificate_hash, .{});
+                if (!std.crypto.timing_safe.eql([Sha256.digest_length]u8, certificate_hash, expected_hash)) {
+                    return error.BadServerHello;
+                }
+            },
+            .callback => |verifier| {
+                const host: ?[]const u8 = if (self.server_name_len > 0) self.server_name_buf[0..self.server_name_len] else null;
+                if (!verifier.verify(verifier.ctx, chain, host)) return error.BadServerHello;
+            },
+            .insecure => {},
+        }
         self.transcript.update(scanned.cv.raw);
 
         const th_for_finished = self.transcript.hash();
@@ -283,7 +322,7 @@ pub fn buildClientHello(out: *std.ArrayListUnmanaged(u8), gpa: std.mem.Allocator
     try w.u16v(@intFromEnum(extension.ExtType.signature_algorithms));
     const sa = try w.open(2);
     const sal = try w.open(2);
-    try w.u16v(sign.SCHEME);
+    for (sign.CLIENT_SCHEMES) |scheme| try w.u16v(scheme);
     try w.close(sal);
     try w.close(sa);
 
@@ -507,12 +546,17 @@ fn parseSelectedAlpn(body: []const u8) wire.Error![]const u8 {
     return try name.take(name.remaining());
 }
 
-fn parseCertificateVerify(body: []const u8) wire.Error![]const u8 {
+const ParsedCertificateVerify = struct {
+    scheme: u16,
+    signature: []const u8,
+};
+
+fn parseCertificateVerify(body: []const u8) wire.Error!ParsedCertificateVerify {
     var r = wire.Reader{ .buf = body };
-    if (try r.readU16() != sign.SCHEME) return error.EncodingError;
+    const scheme = try r.readU16();
     const sig = (try r.vector(2)).buf;
     try r.expectEnd();
-    return sig;
+    return .{ .scheme = scheme, .signature = sig };
 }
 
 fn appendFinished(out: *std.ArrayListUnmanaged(u8), gpa: std.mem.Allocator, verify_data: [finished.LEN]u8) !void {
@@ -905,4 +949,150 @@ test "client rejects a selected PSK index it did not offer" {
     });
     const sh = handshake.peek(flight_bytes.items).?;
     try testing.expectError(error.BadServerHello, client.onServerHello(flight_bytes.items[0..sh.len]));
+}
+
+test "client trust callback receives chain and host, and insecure still checks CertificateVerify" {
+    const server_flight = @import("flight.zig");
+    const signer = try sign.Signer.fromSeed([_]u8{0x42} ** 32);
+    const leaf = signer.publicKeySec1();
+    const intermediate = [_]u8{0xee} ** 12;
+    const certs = [_][]const u8{ &leaf, &intermediate };
+
+    const Probe = struct {
+        accept: bool,
+        calls: usize = 0,
+        chain_len: usize = 0,
+        saw_host: bool = false,
+
+        fn verify(ctx: *anyopaque, chain: []const []const u8, host: ?[]const u8) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.calls += 1;
+            self.chain_len = chain.len;
+            self.saw_host = if (host) |h| std.mem.eql(u8, h, "example.test") else false;
+            return self.accept;
+        }
+    };
+
+    // 1. Callback accepts: receives full chain and host.
+    {
+        var probe = Probe{ .accept = true };
+        var ch: std.ArrayListUnmanaged(u8) = .empty;
+        defer ch.deinit(testing.allocator);
+        var client = Client.init();
+        try client.start(&ch, testing.allocator, .{
+            .random = [_]u8{0x11} ** 32,
+            .ephemeral_seed = [_]u8{0x22} ** 32,
+            .transport_params = &.{ 0x04, 0x01, 0x40 },
+            .alpn = "h3",
+            .server_name = "example.test",
+            .trust = .{ .callback = .{ .ctx = @ptrCast(&probe), .verify = Probe.verify } },
+        });
+        const decoded = try client_hello.parse(ch.items);
+        var server_transcript = transcript.Transcript{};
+        server_transcript.update(decoded.value.raw);
+        var flight_bytes: std.ArrayListUnmanaged(u8) = .empty;
+        defer flight_bytes.deinit(testing.allocator);
+        _ = try server_flight.build(&flight_bytes, testing.allocator, &server_transcript, .{
+            .legacy_session_id = decoded.value.legacy_session_id,
+            .client_key_share = decoded.value.client_key_share,
+        }, .{
+            .random = [_]u8{0xAB} ** 32,
+            .ephemeral_seed = [_]u8{0x33} ** 32,
+            .signer = signer,
+            .cert_chain = &leaf,
+            .certificates = &certs,
+            .transport_params = &.{ 0x04, 0x01, 0x40 },
+            .alpn = "h3",
+        });
+        const sh = handshake.peek(flight_bytes.items).?;
+        _ = try client.onServerHello(flight_bytes.items[0..sh.len]);
+        var fin_out: std.ArrayListUnmanaged(u8) = .empty;
+        defer fin_out.deinit(testing.allocator);
+        const outcome = try client.onServerFlight(&fin_out, testing.allocator, flight_bytes.items[sh.len..]);
+        try testing.expect(outcome != null);
+        try testing.expectEqual(@as(usize, 1), probe.calls);
+        try testing.expectEqual(@as(usize, 2), probe.chain_len);
+        try testing.expect(probe.saw_host);
+    }
+
+    // 2. Callback rejects.
+    {
+        var probe = Probe{ .accept = false };
+        var ch: std.ArrayListUnmanaged(u8) = .empty;
+        defer ch.deinit(testing.allocator);
+        var client = Client.init();
+        try client.start(&ch, testing.allocator, .{
+            .random = [_]u8{0x11} ** 32,
+            .ephemeral_seed = [_]u8{0x22} ** 32,
+            .transport_params = &.{ 0x04, 0x01, 0x40 },
+            .alpn = "h3",
+            .server_name = "example.test",
+            .trust = .{ .callback = .{ .ctx = @ptrCast(&probe), .verify = Probe.verify } },
+        });
+        const decoded = try client_hello.parse(ch.items);
+        var server_transcript = transcript.Transcript{};
+        server_transcript.update(decoded.value.raw);
+        var flight_bytes: std.ArrayListUnmanaged(u8) = .empty;
+        defer flight_bytes.deinit(testing.allocator);
+        _ = try server_flight.build(&flight_bytes, testing.allocator, &server_transcript, .{
+            .legacy_session_id = decoded.value.legacy_session_id,
+            .client_key_share = decoded.value.client_key_share,
+        }, .{
+            .random = [_]u8{0xAB} ** 32,
+            .ephemeral_seed = [_]u8{0x33} ** 32,
+            .signer = signer,
+            .cert_chain = &leaf,
+            .transport_params = &.{ 0x04, 0x01, 0x40 },
+            .alpn = "h3",
+        });
+        const sh = handshake.peek(flight_bytes.items).?;
+        _ = try client.onServerHello(flight_bytes.items[0..sh.len]);
+        var fin_out: std.ArrayListUnmanaged(u8) = .empty;
+        defer fin_out.deinit(testing.allocator);
+        try testing.expectError(error.BadServerHello, client.onServerFlight(&fin_out, testing.allocator, flight_bytes.items[sh.len..]));
+        try testing.expectEqual(@as(usize, 1), probe.calls);
+    }
+
+    // 3. Insecure mode accepts a valid flight, but still rejects a tampered CertificateVerify.
+    {
+        var ch: std.ArrayListUnmanaged(u8) = .empty;
+        defer ch.deinit(testing.allocator);
+        var client = Client.init();
+        try client.start(&ch, testing.allocator, .{
+            .random = [_]u8{0x11} ** 32,
+            .ephemeral_seed = [_]u8{0x22} ** 32,
+            .transport_params = &.{ 0x04, 0x01, 0x40 },
+            .alpn = "h3",
+            .trust = .insecure,
+        });
+        const decoded = try client_hello.parse(ch.items);
+        var server_transcript = transcript.Transcript{};
+        server_transcript.update(decoded.value.raw);
+        var flight_bytes: std.ArrayListUnmanaged(u8) = .empty;
+        defer flight_bytes.deinit(testing.allocator);
+        _ = try server_flight.build(&flight_bytes, testing.allocator, &server_transcript, .{
+            .legacy_session_id = decoded.value.legacy_session_id,
+            .client_key_share = decoded.value.client_key_share,
+        }, .{
+            .random = [_]u8{0xAB} ** 32,
+            .ephemeral_seed = [_]u8{0x33} ** 32,
+            .signer = signer,
+            .cert_chain = &leaf,
+            .transport_params = &.{ 0x04, 0x01, 0x40 },
+            .alpn = "h3",
+        });
+        const sh = handshake.peek(flight_bytes.items).?;
+        _ = try client.onServerHello(flight_bytes.items[0..sh.len]);
+
+        // Flip a byte inside CertificateVerify signature.
+        const ee = handshake.peek(flight_bytes.items[sh.len..]).?;
+        const cert_msg = handshake.peek(flight_bytes.items[sh.len + ee.len ..]).?;
+        const cv_off = sh.len + ee.len + cert_msg.len;
+        const cv_msg = handshake.peek(flight_bytes.items[cv_off..]).?;
+        flight_bytes.items[cv_off + cv_msg.len - 1] ^= 0xff;
+
+        var fin_out: std.ArrayListUnmanaged(u8) = .empty;
+        defer fin_out.deinit(testing.allocator);
+        try testing.expectError(error.BadServerHello, client.onServerFlight(&fin_out, testing.allocator, flight_bytes.items[sh.len..]));
+    }
 }

@@ -877,6 +877,7 @@ const H3Engine = struct {
     limits: core.h3.connection.Limits = .{},
     qc: ?*QuicConnection = null,
     h3: ?*H3Connection = null,
+    verify_callable: ?*c.PyObject = null,
     endpoint_server_cid: ?[]u8 = null,
     retry_original_dcid: ?[]u8 = null,
     endpoint_address_validated: bool = false,
@@ -941,9 +942,15 @@ const H3Engine = struct {
         }
 
         if (peer_address) |addr| {
-            self.qc.?.receiveDatagramFrom(dgram, now, addr) catch |e| return exceptions.raiseQuic(e);
+            self.qc.?.receiveDatagramFrom(dgram, now, addr) catch |e| {
+                if (c.PyErr_Occurred() != null) return null;
+                return exceptions.raiseQuic(e);
+            };
         } else {
-            self.qc.?.receiveDatagram(dgram, now) catch |e| return exceptions.raiseQuic(e);
+            self.qc.?.receiveDatagram(dgram, now) catch |e| {
+                if (c.PyErr_Occurred() != null) return null;
+                return exceptions.raiseQuic(e);
+            };
         }
         self.h3.?.pumpStreams(self.qc.?.changedStreamIds()) catch |e| return exceptions.raiseH3(e);
         return py.none();
@@ -1492,6 +1499,7 @@ const H3Engine = struct {
             q.deinit();
             gpa.destroy(q);
         }
+        if (self.verify_callable) |cb| py.decref(cb);
         if (self.config) |*cfg| cfg.deinit();
         if (self.endpoint_server_cid) |cid| gpa.free(cid);
         if (self.retry_original_dcid) |cid| gpa.free(cid);
@@ -2288,6 +2296,8 @@ fn new_h3(tp: ?*c.PyTypeObject, args: ?*c.PyObject, kwds: ?*c.PyObject) callconv
     var cid_obj: ?*c.PyObject = null;
     var sni_obj: ?*c.PyObject = null;
     var server_certificate_obj: ?*c.PyObject = null;
+    var verify_obj: ?*c.PyObject = null;
+    var verify_certificate_obj: ?*c.PyObject = null;
     var resumption_obj: ?*c.PyObject = null;
     var obfuscated_ticket_age_obj: ?*c.PyObject = null;
     var early_data_obj: ?*c.PyObject = null;
@@ -2296,17 +2306,18 @@ fn new_h3(tp: ?*c.PyTypeObject, args: ?*c.PyObject, kwds: ?*c.PyObject) callconv
     var qpack_max_table_capacity_obj: ?*c.PyObject = null;
     var qpack_blocked_streams_obj: ?*c.PyObject = null;
     var kwlist = [_][*c]u8{
-        @constCast("role"),                     @constCast("protocol"),                    @constCast("credentials"),
-        @constCast("transport_params"),         @constCast("random"),                      @constCast("ephemeral_seed"),
-        @constCast("alpn"),                     @constCast("connection_id"),               @constCast("server_name"),
-        @constCast("server_certificate"),       @constCast("resumption"),                  @constCast("obfuscated_ticket_age"),
-        @constCast("early_data"),               @constCast("remembered_transport_params"), @constCast("validation_token"),
-        @constCast("qpack_max_table_capacity"), @constCast("qpack_blocked_streams"),       null,
+        @constCast("role"),                        @constCast("protocol"),              @constCast("credentials"),
+        @constCast("transport_params"),            @constCast("random"),                @constCast("ephemeral_seed"),
+        @constCast("alpn"),                        @constCast("connection_id"),         @constCast("server_name"),
+        @constCast("server_certificate"),          @constCast("verify"),                @constCast("verify_certificate"),
+        @constCast("resumption"),                  @constCast("obfuscated_ticket_age"), @constCast("early_data"),
+        @constCast("remembered_transport_params"), @constCast("validation_token"),      @constCast("qpack_max_table_capacity"),
+        @constCast("qpack_blocked_streams"),       null,
     };
     if (c.PyArg_ParseTupleAndKeywords(
         args,
         kwds,
-        "l|l$OOOOOOOOOOOOOOO",
+        "l|l$OOOOOOOOOOOOOOOOO",
         @ptrCast(&kwlist),
         &role_val,
         &protocol_val,
@@ -2318,6 +2329,8 @@ fn new_h3(tp: ?*c.PyTypeObject, args: ?*c.PyObject, kwds: ?*c.PyObject) callconv
         &cid_obj,
         &sni_obj,
         &server_certificate_obj,
+        &verify_obj,
+        &verify_certificate_obj,
         &resumption_obj,
         &obfuscated_ticket_age_obj,
         &early_data_obj,
@@ -2373,6 +2386,14 @@ fn new_h3(tp: ?*c.PyTypeObject, args: ?*c.PyObject, kwds: ?*c.PyObject) callconv
             py.decref(obj);
             return py.raiseValue("server_certificate is only valid for HTTP/3 clients");
         }
+        if (verify_obj != null and !py.isNone(verify_obj)) {
+            py.decref(obj);
+            return py.raiseValue("verify is only valid for HTTP/3 clients");
+        }
+        if (verify_certificate_obj != null and !py.isNone(verify_certificate_obj)) {
+            py.decref(obj);
+            return py.raiseValue("verify_certificate is only valid for HTTP/3 clients");
+        }
         if (obfuscated_ticket_age_obj != null and !py.isNone(obfuscated_ticket_age_obj)) {
             py.decref(obj);
             return py.raiseValue("obfuscated_ticket_age is only valid for HTTP/3 clients");
@@ -2419,6 +2440,8 @@ fn new_h3(tp: ?*c.PyTypeObject, args: ?*c.PyObject, kwds: ?*c.PyObject) callconv
             cid_obj,
             sni_obj,
             server_certificate_obj,
+            verify_obj,
+            verify_certificate_obj,
             resumption_identity_obj,
             resumption_psk_obj,
             obfuscated_ticket_age_obj,
@@ -2438,6 +2461,29 @@ fn new_h3(tp: ?*c.PyTypeObject, args: ?*c.PyObject, kwds: ?*c.PyObject) callconv
     return obj;
 }
 
+fn verifierTrampoline(ctx: *anyopaque, chain: []const []const u8, server_name: ?[]const u8) bool {
+    const callable: py.Object = @ptrCast(@alignCast(ctx));
+    const list = c.PyList_New(@intCast(chain.len));
+    if (list == null) return false;
+    defer py.decref(list);
+    for (chain, 0..) |der, i| {
+        const item = py.fromBytes(der);
+        if (item == null) return false;
+        _ = c.PyList_SetItem(list, @intCast(i), item);
+    }
+    const host_obj = if (server_name) |h| py.fromBytes(h) else py.none();
+    if (host_obj == null) return false;
+    defer py.decref(host_obj);
+    const result = c.PyObject_CallFunctionObjArgs(callable, list, host_obj, @as(py.Object, null));
+    if (result == null) return false;
+    defer py.decref(result);
+    if (!py.isNone(result)) {
+        _ = py.raiseType("verify_certificate callback must return None or raise an exception");
+        return false;
+    }
+    return true;
+}
+
 fn buildClientH3(
     _: ?*c.PyTypeObject,
     tp_src: []const u8,
@@ -2447,6 +2493,8 @@ fn buildClientH3(
     cid_obj: ?*c.PyObject,
     sni_obj: ?*c.PyObject,
     server_certificate_obj: ?*c.PyObject,
+    verify_obj: ?*c.PyObject,
+    verify_certificate_obj: ?*c.PyObject,
     resumption_identity_obj: ?*c.PyObject,
     resumption_psk_obj: ?*c.PyObject,
     obfuscated_ticket_age_obj: ?*c.PyObject,
@@ -2465,14 +2513,46 @@ fn buildClientH3(
     }
     const alpn = if (alpn_obj != null and !py.isNone(alpn_obj)) py.asBytes(alpn_obj) orelse return null else "h3";
     const server_name = if (sni_obj != null and !py.isNone(sni_obj)) py.asBytes(sni_obj) orelse return null else null;
-    const server_certificate = if (server_certificate_obj != null and !py.isNone(server_certificate_obj))
+    const has_server_cert = server_certificate_obj != null and !py.isNone(server_certificate_obj);
+    const server_certificate = if (has_server_cert)
         py.asBytes(server_certificate_obj) orelse return null
     else
         &.{};
-    if (server_certificate_obj != null and !py.isNone(server_certificate_obj) and server_certificate.len == 0) {
+    if (has_server_cert and server_certificate.len == 0) {
         _ = py.raiseValue("server_certificate must not be empty");
         return null;
     }
+
+    var verify_enabled = true;
+    if (verify_obj != null and !py.isNone(verify_obj)) {
+        if (@intFromPtr(c.Py_TYPE(verify_obj.?)) != @intFromPtr(py.data("PyBool_Type"))) {
+            _ = py.raiseType("verify must be a bool");
+            return null;
+        }
+        verify_enabled = c.PyObject_IsTrue(verify_obj) == 1;
+    }
+
+    const has_verify_cb = verify_certificate_obj != null and !py.isNone(verify_certificate_obj);
+    if (has_verify_cb and c.PyCallable_Check(verify_certificate_obj) == 0) {
+        _ = py.raiseType("verify_certificate must be callable");
+        return null;
+    }
+    if (!verify_enabled and (has_server_cert or has_verify_cb)) {
+        _ = py.raiseValue("verify=False cannot be combined with server_certificate or verify_certificate");
+        return null;
+    }
+    if (has_server_cert and has_verify_cb) {
+        _ = py.raiseValue("pass either server_certificate or verify_certificate, not both");
+        return null;
+    }
+
+    const trust: ?core.quic.tls.client.CertificateTrust = if (!verify_enabled)
+        .insecure
+    else if (has_verify_cb)
+        .{ .callback = .{ .ctx = @ptrCast(verify_certificate_obj.?), .verify = verifierTrampoline } }
+    else
+        null;
+
     const validation_token = if (validation_token_obj != null and !py.isNone(validation_token_obj)) blk: {
         const token = py.asBytes(validation_token_obj) orelse return null;
         if (token.len == 0) {
@@ -2494,6 +2574,7 @@ fn buildClientH3(
         .alpn = alpn,
         .server_name = server_name,
         .server_certificate = server_certificate,
+        .trust = trust,
         .resumption = if (resumption) |r| .{
             .identity = r.identity,
             .obfuscated_ticket_age = r.obfuscated_ticket_age,
@@ -2526,7 +2607,11 @@ fn buildClientH3(
         return null;
     };
     h.* = H3Connection.initWithLimits(gpa, q, limits);
-    return .{ .limits = limits, .qc = q, .h3 = h };
+    const held_cb: ?*c.PyObject = if (has_verify_cb) blk: {
+        py.incref(verify_certificate_obj.?);
+        break :blk verify_certificate_obj.?;
+    } else null;
+    return .{ .limits = limits, .qc = q, .h3 = h, .verify_callable = held_cb };
 }
 
 fn freeCertificateChain(certificates: [][]u8) void {

@@ -7,35 +7,80 @@
 const std = @import("std");
 const transcript = @import("transcript.zig");
 
-const Ecdsa = std.crypto.sign.ecdsa.EcdsaP256Sha256;
+const EcdsaP256 = std.crypto.sign.ecdsa.EcdsaP256Sha256;
+const EcdsaP384 = std.crypto.sign.ecdsa.EcdsaP384Sha384;
+const Ed25519 = std.crypto.sign.Ed25519;
+const rsa = std.crypto.Certificate.rsa;
+const Sha256 = std.crypto.hash.sha2.Sha256;
+const Sha384 = std.crypto.hash.sha2.Sha384;
+const Sha512 = std.crypto.hash.sha2.Sha512;
 
-/// SignatureScheme ecdsa_secp256r1_sha256 (RFC 8446 4.2.3).
+/// SignatureScheme constants (RFC 8446 4.2.3).
 pub const SCHEME: u16 = 0x0403;
+pub const SCHEME_ECDSA_P256_SHA256: u16 = 0x0403;
+pub const SCHEME_ECDSA_P384_SHA384: u16 = 0x0503;
+pub const SCHEME_RSA_PSS_RSAE_SHA256: u16 = 0x0804;
+pub const SCHEME_RSA_PSS_RSAE_SHA384: u16 = 0x0805;
+pub const SCHEME_RSA_PSS_RSAE_SHA512: u16 = 0x0806;
+pub const SCHEME_ED25519: u16 = 0x0807;
+pub const SCHEME_RSA_PSS_PSS_SHA256: u16 = 0x0809;
+pub const SCHEME_RSA_PSS_PSS_SHA384: u16 = 0x080a;
+pub const SCHEME_RSA_PSS_PSS_SHA512: u16 = 0x080b;
 
-/// The widest DER ECDSA signature, the scratch a builder sizes for `sign`.
-pub const SIG_DER_MAX = Ecdsa.Signature.der_encoded_length_max;
+pub const CLIENT_SCHEMES = [_]u16{
+    SCHEME_ECDSA_P256_SHA256,
+    SCHEME_ECDSA_P384_SHA384,
+    SCHEME_ED25519,
+    SCHEME_RSA_PSS_RSAE_SHA256,
+    SCHEME_RSA_PSS_RSAE_SHA384,
+    SCHEME_RSA_PSS_RSAE_SHA512,
+    SCHEME_RSA_PSS_PSS_SHA256,
+    SCHEME_RSA_PSS_PSS_SHA384,
+    SCHEME_RSA_PSS_PSS_SHA512,
+};
 
-/// The SEC1-uncompressed public point length (0x04 || X || Y), what a Certificate
-/// message carries for ecdsa_secp256r1.
-pub const PUBLIC_SEC1_LEN = Ecdsa.PublicKey.uncompressed_sec1_encoded_length;
+/// The widest DER ECDSA P-256 signature, the scratch a builder sizes for `sign`.
+pub const SIG_DER_MAX = EcdsaP256.Signature.der_encoded_length_max;
+
+/// The SEC1-uncompressed P-256 public point length (0x04 || X || Y).
+pub const PUBLIC_SEC1_LEN = EcdsaP256.PublicKey.uncompressed_sec1_encoded_length;
+const PUBLIC_P384_SEC1_LEN = EcdsaP384.PublicKey.uncompressed_sec1_encoded_length;
 
 /// The 64 spaces + context label + separator prefixed to the transcript hash
 /// before signing (RFC 8446 4.4.3). "server" side, hence the server label.
 const SERVER_CONTEXT = (" " ** 64) ++ "TLS 1.3, server CertificateVerify" ++ "\x00";
 
+const OID_EC_PUBLIC_KEY = [_]u8{ 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01 };
+const OID_PRIME256V1 = [_]u8{ 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07 };
+const OID_SECP384R1 = [_]u8{ 0x2b, 0x81, 0x04, 0x00, 0x22 };
+const OID_RSA_ENCRYPTION = [_]u8{ 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01 };
+const OID_RSASSA_PSS = [_]u8{ 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0a };
+const OID_ED25519 = [_]u8{ 0x2b, 0x65, 0x70 };
+
+pub const PublicKey = union(enum) {
+    ecdsa_p256: []const u8,
+    ecdsa_p384: []const u8,
+    ed25519: [Ed25519.PublicKey.encoded_length]u8,
+    rsa: struct {
+        modulus: []const u8,
+        exponent: []const u8,
+        pss_only: bool,
+    },
+};
+
 pub const Signer = struct {
-    key_pair: Ecdsa.KeyPair,
+    key_pair: EcdsaP256.KeyPair,
 
     /// Derive a signing key from an injected 32-byte seed - a test/sans-IO hook.
     /// Production wires in a real certificate key via `fromSeed` over its scalar.
-    pub fn fromSeed(seed: [Ecdsa.KeyPair.seed_length]u8) !Signer {
-        return .{ .key_pair = try Ecdsa.KeyPair.generateDeterministic(seed) };
+    pub fn fromSeed(seed: [EcdsaP256.KeyPair.seed_length]u8) !Signer {
+        return .{ .key_pair = try EcdsaP256.KeyPair.generateDeterministic(seed) };
     }
 
     /// Load the raw big-endian P-256 private scalar used by an existing certificate.
-    pub fn fromPrivateKey(private_key: [Ecdsa.SecretKey.encoded_length]u8) !Signer {
-        const secret_key = try Ecdsa.SecretKey.fromBytes(private_key);
-        return .{ .key_pair = try Ecdsa.KeyPair.fromSecretKey(secret_key) };
+    pub fn fromPrivateKey(private_key: [EcdsaP256.SecretKey.encoded_length]u8) !Signer {
+        const secret_key = try EcdsaP256.SecretKey.fromBytes(private_key);
+        return .{ .key_pair = try EcdsaP256.KeyPair.fromSecretKey(secret_key) };
     }
 
     /// The SEC1-uncompressed public point (0x04 || X || Y), what a server
@@ -53,51 +98,225 @@ pub const Signer = struct {
     }
 };
 
-/// Verify a DER CertificateVerify signature against a SEC1 public key and the
-/// transcript hash (RFC 8446 4.4.3) - the client's side, used in round-trip tests.
+/// Verify a DER ECDSA P-256 CertificateVerify signature against a SEC1 public
+/// key and the transcript hash (RFC 8446 4.4.3).
 pub fn verify(public_sec1: []const u8, transcript_hash: [transcript.LEN]u8, der_sig: []const u8) !void {
-    const pk = try Ecdsa.PublicKey.fromSec1(public_sec1);
-    const sig = try Ecdsa.Signature.fromDer(der_sig);
+    const pk = try EcdsaP256.PublicKey.fromSec1(public_sec1);
+    const sig = try EcdsaP256.Signature.fromDer(der_sig);
     try sig.verify(&content(transcript_hash), pk);
 }
 
-/// Extract the P-256 SEC1 public key from the Certificate message's first
-/// certificate. zttp's test/raw-public-key form is already SEC1; X.509 DER is
-/// accepted when it carries an id-ecPublicKey prime256v1 SubjectPublicKeyInfo.
+/// Verify a TLS 1.3 server CertificateVerify signature against the leaf
+/// certificate's public key using the negotiated SignatureScheme (RFC 8446 4.4.3).
+pub fn verifyCertificateVerify(
+    cert: []const u8,
+    scheme: u16,
+    transcript_hash: [transcript.LEN]u8,
+    signature: []const u8,
+) !void {
+    const key = try certificatePublicKey(cert);
+    const msg = content(transcript_hash);
+    switch (scheme) {
+        SCHEME_ECDSA_P256_SHA256 => {
+            const point = switch (key) {
+                .ecdsa_p256 => |p| p,
+                else => return error.SignatureSchemeMismatch,
+            };
+            const pk = try EcdsaP256.PublicKey.fromSec1(point);
+            const sig = try EcdsaP256.Signature.fromDer(signature);
+            try sig.verify(&msg, pk);
+        },
+        SCHEME_ECDSA_P384_SHA384 => {
+            const point = switch (key) {
+                .ecdsa_p384 => |p| p,
+                else => return error.SignatureSchemeMismatch,
+            };
+            const pk = try EcdsaP384.PublicKey.fromSec1(point);
+            const sig = try EcdsaP384.Signature.fromDer(signature);
+            try sig.verify(&msg, pk);
+        },
+        SCHEME_ED25519 => {
+            const raw_pk = switch (key) {
+                .ed25519 => |p| p,
+                else => return error.SignatureSchemeMismatch,
+            };
+            if (signature.len != Ed25519.Signature.encoded_length) return error.SignatureVerificationFailed;
+            const pk = try Ed25519.PublicKey.fromBytes(raw_pk);
+            const sig = Ed25519.Signature.fromBytes(signature[0..Ed25519.Signature.encoded_length].*);
+            try sig.verify(&msg, pk);
+        },
+        SCHEME_RSA_PSS_RSAE_SHA256,
+        SCHEME_RSA_PSS_RSAE_SHA384,
+        SCHEME_RSA_PSS_RSAE_SHA512,
+        SCHEME_RSA_PSS_PSS_SHA256,
+        SCHEME_RSA_PSS_PSS_SHA384,
+        SCHEME_RSA_PSS_PSS_SHA512,
+        => {
+            const rsa_key = switch (key) {
+                .rsa => |r| r,
+                else => return error.SignatureSchemeMismatch,
+            };
+            const is_pss_scheme = scheme == SCHEME_RSA_PSS_PSS_SHA256 or
+                scheme == SCHEME_RSA_PSS_PSS_SHA384 or
+                scheme == SCHEME_RSA_PSS_PSS_SHA512;
+            if (rsa_key.pss_only != is_pss_scheme) return error.SignatureSchemeMismatch;
+            try verifyRsaPss(scheme, rsa_key.modulus, rsa_key.exponent, &msg, signature);
+        },
+        else => return error.UnsupportedSignatureScheme,
+    }
+}
+
+fn verifyRsaPss(scheme: u16, modulus: []const u8, exponent: []const u8, msg: []const u8, signature: []const u8) !void {
+    switch (modulus.len) {
+        inline 128, 256, 384, 512 => |mlen| {
+            if (signature.len != mlen) return error.SignatureVerificationFailed;
+            const pk = rsa.PublicKey.fromBytes(exponent, modulus) catch return error.UnsupportedCertificate;
+            const sig_arr: [mlen]u8 = signature[0..mlen].*;
+            switch (scheme) {
+                SCHEME_RSA_PSS_RSAE_SHA256, SCHEME_RSA_PSS_PSS_SHA256 => try rsa.PSSSignature.verify(mlen, sig_arr, msg, pk, Sha256),
+                SCHEME_RSA_PSS_RSAE_SHA384, SCHEME_RSA_PSS_PSS_SHA384 => try rsa.PSSSignature.verify(mlen, sig_arr, msg, pk, Sha384),
+                SCHEME_RSA_PSS_RSAE_SHA512, SCHEME_RSA_PSS_PSS_SHA512 => try rsa.PSSSignature.verify(mlen, sig_arr, msg, pk, Sha512),
+                else => return error.UnsupportedSignatureScheme,
+            }
+        },
+        else => return error.UnsupportedCertificate,
+    }
+}
+
+/// Extract a P-256 SEC1 public key from a raw SEC1 point or X.509 DER certificate.
 pub fn certificatePublicKeySec1(cert: []const u8) ![]const u8 {
-    if (cert.len == PUBLIC_SEC1_LEN) {
-        _ = try Ecdsa.PublicKey.fromSec1(cert);
-        return cert;
+    return switch (try certificatePublicKey(cert)) {
+        .ecdsa_p256 => |point| point,
+        else => error.UnsupportedCertificate,
+    };
+}
+
+/// Extract the SubjectPublicKeyInfo public key from an X.509 DER certificate
+/// (or zttp's 65-byte raw SEC1 P-256 test form) using a bounded, no-panic DER parser.
+pub fn certificatePublicKey(cert: []const u8) !PublicKey {
+    if (cert.len == PUBLIC_SEC1_LEN and cert[0] == 0x04) {
+        _ = try EcdsaP256.PublicKey.fromSec1(cert);
+        return .{ .ecdsa_p256 = cert };
     }
 
-    const ec_p256_algorithm = [_]u8{
-        0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, // id-ecPublicKey
-        0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, // prime256v1
-    };
-    var search_from: usize = 0;
-    while (std.mem.indexOfPos(u8, cert, search_from, &ec_p256_algorithm)) |alg_pos| {
-        var pos = alg_pos + ec_p256_algorithm.len;
-        if (pos >= cert.len or cert[pos] != 0x03) {
-            search_from = alg_pos + 1;
-            continue;
-        }
-        pos += 1;
-        const bit_string_len = derLength(cert, &pos) catch {
-            search_from = alg_pos + 1;
-            continue;
-        };
-        if (bit_string_len == PUBLIC_SEC1_LEN + 1 and
-            pos + bit_string_len <= cert.len and
-            cert[pos] == 0x00 and
-            cert[pos + 1] == 0x04)
-        {
-            const public_sec1 = cert[pos + 1 .. pos + 1 + PUBLIC_SEC1_LEN];
-            _ = try Ecdsa.PublicKey.fromSec1(public_sec1);
-            return public_sec1;
-        }
-        search_from = alg_pos + 1;
+    // Try full X.509 Certificate ::= SEQUENCE { tbsCertificate, signatureAlgorithm, signatureValue }.
+    if (parseCertificateSpki(cert)) |spki| return parseSpki(spki);
+    // Also accept a bare SubjectPublicKeyInfo SEQUENCE (used by low-level unit tests).
+    var r = DerReader{ .buf = cert };
+    const top = r.expect(0x30) catch return error.UnsupportedCertificate;
+    if (r.pos != cert.len) return error.UnsupportedCertificate;
+    return parseSpki(top.content);
+}
+
+const DerElement = struct { tag: u8, content: []const u8 };
+
+const DerReader = struct {
+    buf: []const u8,
+    pos: usize = 0,
+
+    fn next(self: *DerReader) !DerElement {
+        if (self.pos >= self.buf.len) return error.InvalidDer;
+        const tag = self.buf[self.pos];
+        self.pos += 1;
+        const len = try derLength(self.buf, &self.pos);
+        if (len > self.buf.len - self.pos) return error.InvalidDer;
+        const content_slice = self.buf[self.pos .. self.pos + len];
+        self.pos += len;
+        return .{ .tag = tag, .content = content_slice };
     }
+
+    fn expect(self: *DerReader, tag: u8) !DerElement {
+        const el = try self.next();
+        if (el.tag != tag) return error.InvalidDer;
+        return el;
+    }
+
+    fn peekTag(self: *const DerReader) ?u8 {
+        if (self.pos >= self.buf.len) return null;
+        return self.buf[self.pos];
+    }
+};
+
+fn parseCertificateSpki(der: []const u8) ?[]const u8 {
+    var outer = DerReader{ .buf = der };
+    const cert_seq = outer.expect(0x30) catch return null;
+    if (outer.pos != der.len) return null;
+    var cert = DerReader{ .buf = cert_seq.content };
+    const tbs_seq = cert.expect(0x30) catch return null;
+    // Certificate must also contain signatureAlgorithm (SEQUENCE) and signatureValue (BIT STRING).
+    _ = cert.expect(0x30) catch return null;
+    _ = cert.expect(0x03) catch return null;
+    if (cert.pos != cert_seq.content.len) return null;
+
+    var tbs = DerReader{ .buf = tbs_seq.content };
+    if (tbs.peekTag() == 0xa0) _ = tbs.next() catch return null; // optional [0] EXPLICIT version
+    _ = tbs.expect(0x02) catch return null; // serialNumber INTEGER
+    _ = tbs.expect(0x30) catch return null; // signature AlgorithmIdentifier
+    _ = tbs.expect(0x30) catch return null; // issuer Name
+    _ = tbs.expect(0x30) catch return null; // validity Validity
+    _ = tbs.expect(0x30) catch return null; // subject Name
+    const spki = tbs.expect(0x30) catch return null; // subjectPublicKeyInfo SEQUENCE
+    return spki.content;
+}
+
+fn parseSpki(spki_content: []const u8) !PublicKey {
+    var spki = DerReader{ .buf = spki_content };
+    const algo_seq = spki.expect(0x30) catch return error.UnsupportedCertificate;
+    const key_bits = spki.expect(0x03) catch return error.UnsupportedCertificate;
+    if (spki.pos != spki_content.len) return error.UnsupportedCertificate;
+    if (key_bits.content.len < 2 or key_bits.content[0] != 0x00) return error.UnsupportedCertificate;
+    const raw_key = key_bits.content[1..];
+
+    var algo = DerReader{ .buf = algo_seq.content };
+    const algo_oid = algo.expect(0x06) catch return error.UnsupportedCertificate;
+
+    if (std.mem.eql(u8, algo_oid.content, &OID_EC_PUBLIC_KEY)) {
+        const curve_oid = algo.expect(0x06) catch return error.UnsupportedCertificate;
+        if (std.mem.eql(u8, curve_oid.content, &OID_PRIME256V1)) {
+            if (raw_key.len != PUBLIC_SEC1_LEN or raw_key[0] != 0x04) return error.UnsupportedCertificate;
+            _ = EcdsaP256.PublicKey.fromSec1(raw_key) catch return error.UnsupportedCertificate;
+            return .{ .ecdsa_p256 = raw_key };
+        }
+        if (std.mem.eql(u8, curve_oid.content, &OID_SECP384R1)) {
+            if (raw_key.len != PUBLIC_P384_SEC1_LEN or raw_key[0] != 0x04) return error.UnsupportedCertificate;
+            _ = EcdsaP384.PublicKey.fromSec1(raw_key) catch return error.UnsupportedCertificate;
+            return .{ .ecdsa_p384 = raw_key };
+        }
+        return error.UnsupportedCertificate;
+    }
+
+    if (std.mem.eql(u8, algo_oid.content, &OID_ED25519)) {
+        if (algo.pos != algo_seq.content.len) return error.UnsupportedCertificate; // RFC 8410: parameters MUST be absent
+        if (raw_key.len != Ed25519.PublicKey.encoded_length) return error.UnsupportedCertificate;
+        const raw_arr: [Ed25519.PublicKey.encoded_length]u8 = raw_key[0..Ed25519.PublicKey.encoded_length].*;
+        _ = Ed25519.PublicKey.fromBytes(raw_arr) catch return error.UnsupportedCertificate;
+        return .{ .ed25519 = raw_arr };
+    }
+
+    const is_rsa_enc = std.mem.eql(u8, algo_oid.content, &OID_RSA_ENCRYPTION);
+    const is_rsa_pss = std.mem.eql(u8, algo_oid.content, &OID_RSASSA_PSS);
+    if (is_rsa_enc or is_rsa_pss) {
+        var key_reader = DerReader{ .buf = raw_key };
+        const rsa_seq = key_reader.expect(0x30) catch return error.UnsupportedCertificate;
+        if (key_reader.pos != raw_key.len) return error.UnsupportedCertificate;
+        var rsa_fields = DerReader{ .buf = rsa_seq.content };
+        const mod_el = rsa_fields.expect(0x02) catch return error.UnsupportedCertificate;
+        const exp_el = rsa_fields.expect(0x02) catch return error.UnsupportedCertificate;
+        if (rsa_fields.pos != rsa_seq.content.len) return error.UnsupportedCertificate;
+        const modulus = trimPositiveDerInt(mod_el.content) orelse return error.UnsupportedCertificate;
+        const exponent = trimPositiveDerInt(exp_el.content) orelse return error.UnsupportedCertificate;
+        return .{ .rsa = .{ .modulus = modulus, .exponent = exponent, .pss_only = is_rsa_pss } };
+    }
+
     return error.UnsupportedCertificate;
+}
+
+fn trimPositiveDerInt(bytes: []const u8) ?[]const u8 {
+    if (bytes.len == 0 or (bytes[0] & 0x80) != 0) return null; // must be positive ASN.1 INTEGER
+    var i: usize = 0;
+    while (i < bytes.len and bytes[i] == 0) : (i += 1) {}
+    if (i == bytes.len) return null;
+    return bytes[i..];
 }
 
 fn derLength(buf: []const u8, pos: *usize) !usize {
@@ -129,15 +348,16 @@ const testing = std.testing;
 test "CertificateVerify round-trips through the client's verify" {
     const signer = try Signer.fromSeed([_]u8{0x42} ** 32);
     const th = [_]u8{0xAB} ** 32;
-    var buf: [Ecdsa.Signature.der_encoded_length_max]u8 = undefined;
+    var buf: [EcdsaP256.Signature.der_encoded_length_max]u8 = undefined;
     const der = try signer.sign(th, &buf);
     try verify(&signer.publicKeySec1(), th, der);
+    try verifyCertificateVerify(&signer.publicKeySec1(), SCHEME_ECDSA_P256_SHA256, th, der);
 }
 
 test "Signer loads a raw private scalar" {
-    const private_key = [_]u8{0x42} ** Ecdsa.SecretKey.encoded_length;
+    const private_key = [_]u8{0x42} ** EcdsaP256.SecretKey.encoded_length;
     const signer = try Signer.fromPrivateKey(private_key);
-    const expected = (try Ecdsa.KeyPair.fromSecretKey(try Ecdsa.SecretKey.fromBytes(private_key))).public_key;
+    const expected = (try EcdsaP256.KeyPair.fromSecretKey(try EcdsaP256.SecretKey.fromBytes(private_key))).public_key;
     try testing.expectEqualSlices(u8, &expected.toUncompressedSec1(), &signer.publicKeySec1());
 }
 
@@ -159,10 +379,54 @@ test "certificatePublicKeySec1 extracts a P-256 key from DER SubjectPublicKeyInf
     try testing.expectError(error.UnsupportedCertificate, certificatePublicKeySec1(&[_]u8{0xcc} ** 48));
 }
 
+test "verifyCertificateVerify supports ECDSA P-384 and Ed25519 SPKI keys" {
+    const th = [_]u8{0xCD} ** 32;
+    const msg = content(th);
+
+    // ECDSA P-384
+    const p384_kp = try EcdsaP384.KeyPair.generateDeterministic([_]u8{0x33} ** EcdsaP384.KeyPair.seed_length);
+    const p384_pub = p384_kp.public_key.toUncompressedSec1();
+    var p384_sig_buf: [EcdsaP384.Signature.der_encoded_length_max]u8 = undefined;
+    const p384_sig = (try p384_kp.sign(&msg, null)).toDer(&p384_sig_buf);
+    const p384_prefix = [_]u8{
+        0x30, 0x76, // SubjectPublicKeyInfo SEQUENCE (118 bytes)
+        0x30, 0x10, // AlgorithmIdentifier SEQUENCE (16 bytes)
+        0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, // id-ecPublicKey
+        0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x22, // secp384r1
+        0x03, 0x62, 0x00, // BIT STRING (98 bytes = 0x00 || 97-byte SEC1)
+    };
+    var p384_spki: [p384_prefix.len + PUBLIC_P384_SEC1_LEN]u8 = undefined;
+    @memcpy(p384_spki[0..p384_prefix.len], &p384_prefix);
+    @memcpy(p384_spki[p384_prefix.len..], &p384_pub);
+    try verifyCertificateVerify(&p384_spki, SCHEME_ECDSA_P384_SHA384, th, p384_sig);
+    try testing.expectError(error.SignatureSchemeMismatch, verifyCertificateVerify(&p384_spki, SCHEME_ECDSA_P256_SHA256, th, p384_sig));
+
+    // Ed25519
+    const ed_kp = try Ed25519.KeyPair.generateDeterministic([_]u8{0x55} ** Ed25519.KeyPair.seed_length);
+    const ed_pub = ed_kp.public_key.toBytes();
+    const ed_sig = (try ed_kp.sign(&msg, null)).toBytes();
+    const ed_prefix = [_]u8{
+        0x30, 0x2a, // SubjectPublicKeyInfo SEQUENCE (42 bytes)
+        0x30, 0x05, // AlgorithmIdentifier SEQUENCE (5 bytes)
+        0x06, 0x03, 0x2b, 0x65, 0x70, // id-Ed25519
+        0x03, 0x21, 0x00, // BIT STRING (33 bytes = 0x00 || 32-byte pubkey)
+    };
+    var ed_spki: [ed_prefix.len + 32]u8 = undefined;
+    @memcpy(ed_spki[0..ed_prefix.len], &ed_prefix);
+    @memcpy(ed_spki[ed_prefix.len..], &ed_pub);
+    try verifyCertificateVerify(&ed_spki, SCHEME_ED25519, th, &ed_sig);
+    try testing.expectError(error.SignatureSchemeMismatch, verifyCertificateVerify(&ed_spki, SCHEME_ECDSA_P256_SHA256, th, &ed_sig));
+    const other_th = [_]u8{0xCE} ** 32;
+    try testing.expectError(error.SignatureVerificationFailed, verifyCertificateVerify(&ed_spki, SCHEME_ED25519, other_th, &ed_sig));
+    var bad_ed_sig = ed_sig;
+    bad_ed_sig[0] ^= 0xff;
+    try testing.expectError(error.InvalidEncoding, verifyCertificateVerify(&ed_spki, SCHEME_ED25519, th, &bad_ed_sig));
+}
+
 test "a tampered transcript hash fails verification" {
     const signer = try Signer.fromSeed([_]u8{0x42} ** 32);
     const th = [_]u8{0xAB} ** 32;
-    var buf: [Ecdsa.Signature.der_encoded_length_max]u8 = undefined;
+    var buf: [EcdsaP256.Signature.der_encoded_length_max]u8 = undefined;
     const der = try signer.sign(th, &buf);
     const other = [_]u8{0xAC} ** 32;
     try testing.expectError(error.SignatureVerificationFailed, verify(&signer.publicKeySec1(), other, der));
