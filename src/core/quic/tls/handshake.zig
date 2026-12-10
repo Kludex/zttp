@@ -85,8 +85,11 @@ pub fn certificateChain(body: []const u8, out: [][]const u8) wire.Error!usize {
         const cert = (try list.vector(3)).buf;
         if (cert.len == 0) return error.EncodingError;
         var extensions = try list.vector(2); // extensions<0..2^16-1>
+        var seen = std.StaticBitSet(0x1_0000).initEmpty();
         while (extensions.remaining() != 0) {
-            _ = try extensions.readU16();
+            const ext_type = try extensions.readU16();
+            if (seen.isSet(ext_type)) return error.EncodingError; // RFC 8446 4.2
+            seen.set(ext_type);
             _ = try extensions.vector(2);
         }
         out[count] = cert;
@@ -152,4 +155,14 @@ test "certificateChain parses multi-cert chains and rejects invalid framing" {
         0x00, 0x01, 0xff, // 1-byte truncated extension
     };
     try testing.expectError(error.Truncated, certificateChain(&bad_ext, &certs));
+    // Duplicate CertificateEntry extension type rejected (RFC 8446 4.2).
+    const dup_ext = [_]u8{
+        0x00, // empty context
+        0x00, 0x00, 0x0f, // certificate_list length = 15
+        0x00, 0x00, 0x02, 0xaa, 0xbb, // 2-byte cert
+        0x00, 0x08, // 8 bytes of extensions
+        0x00, 0x05, 0x00, 0x00, // ext type 5, len 0
+        0x00, 0x05, 0x00, 0x00, // duplicate ext type 5, len 0
+    };
+    try testing.expectError(error.EncodingError, certificateChain(&dup_ext, &certs));
 }
