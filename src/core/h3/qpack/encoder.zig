@@ -193,13 +193,15 @@ pub const Encoder = struct {
         for (refs) |ref| {
             if (ref) |abs| ric = @max(ric, abs + 1);
         }
-        const max_entries = capacity / 32;
-        const full_range = max_entries * 2;
-        if (full_range == 0 or ric == 0) {
+        const max_entries: u64 = peer_capacity / 32;
+        if (max_entries == 0 or ric == 0) {
             try encode(field_block, self.gpa, headers);
             return;
         }
-        const encoded_ric = (ric % full_range) + 1;
+        const encoded_ric = if (std.math.mul(u64, max_entries, 2)) |full_range|
+            (ric % full_range) + 1
+        else |_|
+            ric + 1;
         try writeInteger(field_block, self.gpa, encoded_ric, 8, 0x00);
         try writeInteger(field_block, self.gpa, 0, 7, 0x00); // Base = Required Insert Count.
 
@@ -673,4 +675,33 @@ test "invalid insert count increment leaves encoder state unchanged" {
     enc.insert_count = 1;
     try testing.expectError(error.DecompressionFailed, enc.processDecoder(&.{0x02}));
     try testing.expectEqual(@as(u64, 0), enc.known_received_count);
+}
+
+test "required insert count uses peer advertised capacity even above local clamp" {
+    var enc = Encoder.init(testing.allocator);
+    defer enc.deinit();
+    var dec = decoder.Decoder.init(testing.allocator, 1 << 20);
+    defer dec.deinit();
+    const peer_capacity: usize = 8192;
+    dec.setMaxDynamicCapacity(peer_capacity);
+
+    var val_buf: [16]u8 = undefined;
+    for (0..260) |i| {
+        const val = std.fmt.bufPrint(&val_buf, "v-{d}", .{i}) catch unreachable;
+        const stream_id: u64 = @intCast(i * 4);
+        var block: std.ArrayList(u8) = .empty;
+        defer block.deinit(testing.allocator);
+        var enc_stream: std.ArrayList(u8) = .empty;
+        defer enc_stream.deinit(testing.allocator);
+        try enc.encodeFieldSection(&block, &enc_stream, stream_id, &.{.{ .name = "x-k", .value = val }}, peer_capacity, 16);
+        const progress = try dec.processEncoder(enc_stream.items);
+        try testing.expectEqual(enc_stream.items.len, progress.consumed);
+        const out = try dec.decode(block.items);
+        try testing.expectEqual(@as(usize, 1), out.len);
+        try testing.expectEqualStrings(val, out[0].value);
+        var ack: std.ArrayList(u8) = .empty;
+        defer ack.deinit(testing.allocator);
+        try encodeSectionAcknowledgment(&ack, testing.allocator, stream_id);
+        _ = try enc.processDecoder(ack.items);
+    }
 }

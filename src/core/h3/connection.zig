@@ -44,6 +44,10 @@ pub const Error = error{
 pub const Limits = struct {
     /// Require the integrator to drain before the next pump batch once this many events are waiting.
     max_pending_events: usize = 1024,
+    /// Decoder QPACK dynamic-table capacity advertised in SETTINGS (0 disables dynamic QPACK decoding).
+    qpack_max_table_capacity: usize = QPACK_MAX_TABLE_CAPACITY,
+    /// Maximum QPACK-blocked streams advertised in SETTINGS and enforced locally.
+    qpack_blocked_streams: u64 = QPACK_BLOCKED_STREAMS,
 };
 
 const MsgState = enum { idle, headers_done, trailers_done, done, rejected };
@@ -185,7 +189,7 @@ pub const Connection = struct {
     /// Initialize a connection with explicit resource limits.
     pub fn initWithLimits(gpa: std.mem.Allocator, qc: *quic_conn.Connection, limits: Limits) Connection {
         var dec = qpack.Decoder.init(gpa, MAX_FIELD_SECTION_SIZE);
-        dec.setMaxDynamicCapacity(QPACK_MAX_TABLE_CAPACITY);
+        dec.setMaxDynamicCapacity(limits.qpack_max_table_capacity);
         return .{
             .gpa = gpa,
             .qc = qc,
@@ -264,9 +268,9 @@ pub const Connection = struct {
         // SETTINGS_MAX_FIELD_SECTION_SIZE = our decode cap. QPACK capacity advertises
         // how much dynamic table state our decoder is prepared to keep.
         varint.append(&settings, self.gpa, @intFromEnum(h3_stream.SettingId.qpack_max_table_capacity)) catch return error.OutOfMemory;
-        varint.append(&settings, self.gpa, @as(u64, QPACK_MAX_TABLE_CAPACITY)) catch return error.OutOfMemory;
+        varint.append(&settings, self.gpa, @as(u64, self.limits.qpack_max_table_capacity)) catch return error.OutOfMemory;
         varint.append(&settings, self.gpa, @intFromEnum(h3_stream.SettingId.qpack_blocked_streams)) catch return error.OutOfMemory;
-        varint.append(&settings, self.gpa, QPACK_BLOCKED_STREAMS) catch return error.OutOfMemory;
+        varint.append(&settings, self.gpa, self.limits.qpack_blocked_streams) catch return error.OutOfMemory;
         varint.append(&settings, self.gpa, @intFromEnum(h3_stream.SettingId.max_field_section_size)) catch return error.OutOfMemory;
         varint.append(&settings, self.gpa, MAX_FIELD_SECTION_SIZE) catch return error.OutOfMemory;
 
@@ -852,7 +856,7 @@ pub const Connection = struct {
 
     fn blockHeaders(self: *Connection, rs: *RequestStream, block: []const u8, section: BlockedSection) Error!void {
         if (rs.blocked_headers != null) return;
-        if (self.blockedStreamCount() >= QPACK_BLOCKED_STREAMS) return self.fail(.qpack_decompression_failed, "too many blocked QPACK streams");
+        if (self.blockedStreamCount() >= self.limits.qpack_blocked_streams) return self.fail(.qpack_decompression_failed, "too many blocked QPACK streams");
         rs.blocked_headers = self.gpa.dupe(u8, block) catch return error.OutOfMemory;
         rs.blocked_section = section;
         rs.qpack_section_pending = true;
@@ -865,18 +869,43 @@ pub const Connection = struct {
     }
 
     fn resumeBlockedStreams(self: *Connection) Error!void {
-        var ids: [64]u64 = undefined;
-        var n: usize = 0;
-        var it = self.streams.iterator();
-        while (it.next()) |e| {
-            if (e.value_ptr.blocked_headers == null) continue;
-            if (n == ids.len) break;
-            ids[n] = e.key_ptr.*;
-            n += 1;
-        }
-        for (ids[0..n]) |id| {
-            const resumed = try self.resumeBlockedStream(id);
-            if (resumed) try self.pump(id);
+        // Walk blocked stream IDs in strictly ascending batches of 64 using stack
+        // storage so resumption never fails with OutOfMemory after QPACK inserts
+        // were applied, while still covering qpack_blocked_streams > 64.
+        var min_id: u64 = 0;
+        while (true) {
+            var ids: [64]u64 = undefined;
+            var n: usize = 0;
+            var max_in_batch: u64 = 0;
+            var it = self.streams.iterator();
+            while (it.next()) |e| {
+                if (e.value_ptr.blocked_headers == null) continue;
+                const id = e.key_ptr.*;
+                if (id < min_id) continue;
+                if (n < ids.len) {
+                    ids[n] = id;
+                    n += 1;
+                    if (id > max_in_batch) max_in_batch = id;
+                } else if (id < max_in_batch) {
+                    var max_idx: usize = 0;
+                    for (ids[1..], 1..) |v, idx| {
+                        if (v > ids[max_idx]) max_idx = idx;
+                    }
+                    ids[max_idx] = id;
+                    max_in_batch = ids[0];
+                    for (ids[1..]) |v| {
+                        if (v > max_in_batch) max_in_batch = v;
+                    }
+                }
+            }
+            if (n == 0) break;
+            std.mem.sort(u64, ids[0..n], {}, std.sort.asc(u64));
+            for (ids[0..n]) |id| {
+                const resumed = try self.resumeBlockedStream(id);
+                if (resumed) try self.pump(id);
+            }
+            if (n < ids.len) break;
+            min_id = std.math.add(u64, ids[n - 1], 1) catch break;
         }
     }
 

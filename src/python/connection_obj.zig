@@ -432,7 +432,15 @@ fn randomSigner() ?Signer {
     return null;
 }
 
-fn rememberServerTicket(identity: []const u8, psk: [32]u8, lifetime: u32, age_add: u32, issued_at_ms: u64, max_early_data_size: ?u32) !void {
+fn rememberServerTicket(
+    identity: []const u8,
+    psk: [32]u8,
+    lifetime: u32,
+    age_add: u32,
+    issued_at_ms: u64,
+    max_early_data_size: ?u32,
+    h3_settings: core.quic.tls.flight.EarlyDataH3Settings,
+) !void {
     if (lifetime == 0) return;
     var critical_section: py.CriticalSection = .{};
     critical_section.beginObject(module_lock_object);
@@ -445,6 +453,7 @@ fn rememberServerTicket(identity: []const u8, psk: [32]u8, lifetime: u32, age_ad
             entry.issued_at_ms = issued_at_ms;
             entry.max_early_data_size = max_early_data_size;
             entry.early_data_used = false;
+            entry.early_data_h3_settings = h3_settings;
             return;
         }
     }
@@ -467,6 +476,7 @@ fn rememberServerTicket(identity: []const u8, psk: [32]u8, lifetime: u32, age_ad
         .ticket_age_add = age_add,
         .issued_at_ms = issued_at_ms,
         .max_early_data_size = max_early_data_size,
+        .early_data_h3_settings = h3_settings,
     };
     server_ticket_store_len += 1;
 }
@@ -838,7 +848,7 @@ const ServerConfig = struct {
         if (self.resumption_identity) |id| gpa.free(id);
     }
 
-    fn flightConfig(self: *const ServerConfig, now: u64) FlightConfig {
+    fn flightConfig(self: *const ServerConfig, now: u64, limits: core.h3.connection.Limits) FlightConfig {
         return .{
             .random = self.random,
             .ephemeral_seed = self.ephemeral_seed,
@@ -850,6 +860,10 @@ const ServerConfig = struct {
             .resumption = if (self.resumption_identity) |identity| .{ .identity = identity, .psk = self.resumption_psk.? } else null,
             .resumption_store = serverTickets(),
             .now_ms = now / std.time.us_per_ms,
+            .early_data_h3_settings = .{
+                .qpack_max_table_capacity = @as(u64, limits.qpack_max_table_capacity),
+                .qpack_blocked_streams = limits.qpack_blocked_streams,
+            },
         };
     }
 };
@@ -860,6 +874,7 @@ const ServerConfig = struct {
 /// first Initial.
 const H3Engine = struct {
     config: ?ServerConfig = null,
+    limits: core.h3.connection.Limits = .{},
     qc: ?*QuicConnection = null,
     h3: ?*H3Connection = null,
     endpoint_server_cid: ?[]u8 = null,
@@ -906,11 +921,11 @@ const H3Engine = struct {
             const q = gpa.create(QuicConnection) catch return c.PyErr_NoMemory();
             q.* = (if (self.endpoint_server_cid) |server_cid|
                 if (self.retry_original_dcid) |original_dcid|
-                    QuicConnection.initServerAfterRetry(gpa, original_dcid, server_cid, cfg.flightConfig(now))
+                    QuicConnection.initServerAfterRetry(gpa, original_dcid, server_cid, cfg.flightConfig(now, self.limits))
                 else
-                    QuicConnection.initServerWithCid(gpa, hdr.dcid, server_cid, cfg.flightConfig(now))
+                    QuicConnection.initServerWithCid(gpa, hdr.dcid, server_cid, cfg.flightConfig(now, self.limits))
             else
-                QuicConnection.initServer(gpa, hdr.dcid, cfg.flightConfig(now))) catch |e| {
+                QuicConnection.initServer(gpa, hdr.dcid, cfg.flightConfig(now, self.limits))) catch |e| {
                 gpa.destroy(q);
                 return exceptions.raiseQuic(e);
             };
@@ -920,7 +935,7 @@ const H3Engine = struct {
                 return c.PyErr_NoMemory();
             };
             if (self.endpoint_address_validated) q.markAddressValidated();
-            h.* = H3Connection.init(gpa, q);
+            h.* = H3Connection.initWithLimits(gpa, q, self.limits);
             self.qc = q;
             self.h3 = h;
         }
@@ -1229,7 +1244,18 @@ const H3Engine = struct {
             else => return py.raise(exceptions.LocalProtocolError, "cannot send a TLS session ticket before the HTTP/3 server handshake is confirmed, or the ticket fields are invalid"),
         };
         if (psk) |value| {
-            rememberServerTicket(ticket, value, lifetime, age_add, self.now / std.time.us_per_ms, max_early_data_size) catch return c.PyErr_NoMemory();
+            rememberServerTicket(
+                ticket,
+                value,
+                lifetime,
+                age_add,
+                self.now / std.time.us_per_ms,
+                max_early_data_size,
+                .{
+                    .qpack_max_table_capacity = @as(u64, self.limits.qpack_max_table_capacity),
+                    .qpack_blocked_streams = self.limits.qpack_blocked_streams,
+                },
+            ) catch return c.PyErr_NoMemory();
         }
         return if (psk) |value| py.fromBytes(&value) else py.none();
     }
@@ -2228,6 +2254,32 @@ fn new_h2(tp: ?*c.PyTypeObject, args: ?*c.PyObject, kwds: ?*c.PyObject) callconv
 // positional-or-keyword so the Connection(SERVER, HTTP3, ...) factory form works.
 // The advanced QUIC/TLS fields are optional overrides; normal callers only choose
 // the role/protocol and any application-level values such as server_name.
+fn parseOptionalH3Varint(obj: ?*c.PyObject, default: u64, max_value: u64, message: [*c]const u8) ?u64 {
+    if (obj == null or py.isNone(obj)) return default;
+    if (@intFromPtr(c.Py_TYPE(obj.?)) == @intFromPtr(py.data("PyBool_Type"))) {
+        _ = py.raiseValue(message);
+        return null;
+    }
+    const is_int = c.PyObject_IsInstance(obj.?, @ptrCast(py.data("PyLong_Type")));
+    if (is_int < 0) return null;
+    if (is_int == 0) {
+        _ = py.raiseValue(message);
+        return null;
+    }
+    const parsed = c.PyLong_AsUnsignedLongLong(obj);
+    if (parsed == std.math.maxInt(c_ulonglong) and c.PyErr_Occurred() != null) {
+        c.PyErr_Clear();
+        _ = py.raiseValue(message);
+        return null;
+    }
+    const value: u64 = @intCast(parsed);
+    if (value > max_value) {
+        _ = py.raiseValue(message);
+        return null;
+    }
+    return value;
+}
+
 fn new_h3(tp: ?*c.PyTypeObject, args: ?*c.PyObject, kwds: ?*c.PyObject) callconv(.c) py.Object {
     var role_val: c_long = 0;
     var protocol_val: c_long = HTTP3;
@@ -2244,18 +2296,20 @@ fn new_h3(tp: ?*c.PyTypeObject, args: ?*c.PyObject, kwds: ?*c.PyObject) callconv
     var early_data_obj: ?*c.PyObject = null;
     var remembered_tp_obj: ?*c.PyObject = null;
     var validation_token_obj: ?*c.PyObject = null;
+    var qpack_max_table_capacity_obj: ?*c.PyObject = null;
+    var qpack_blocked_streams_obj: ?*c.PyObject = null;
     var kwlist = [_][*c]u8{
-        @constCast("role"),               @constCast("protocol"),                    @constCast("credentials"),
-        @constCast("transport_params"),   @constCast("random"),                      @constCast("ephemeral_seed"),
-        @constCast("alpn"),               @constCast("connection_id"),               @constCast("server_name"),
-        @constCast("server_certificate"), @constCast("resumption"),                  @constCast("obfuscated_ticket_age"),
-        @constCast("early_data"),         @constCast("remembered_transport_params"), @constCast("validation_token"),
-        null,
+        @constCast("role"),                     @constCast("protocol"),                    @constCast("credentials"),
+        @constCast("transport_params"),         @constCast("random"),                      @constCast("ephemeral_seed"),
+        @constCast("alpn"),                     @constCast("connection_id"),               @constCast("server_name"),
+        @constCast("server_certificate"),       @constCast("resumption"),                  @constCast("obfuscated_ticket_age"),
+        @constCast("early_data"),               @constCast("remembered_transport_params"), @constCast("validation_token"),
+        @constCast("qpack_max_table_capacity"), @constCast("qpack_blocked_streams"),       null,
     };
     if (c.PyArg_ParseTupleAndKeywords(
         args,
         kwds,
-        "l|l$OOOOOOOOOOOOO",
+        "l|l$OOOOOOOOOOOOOOO",
         @ptrCast(&kwlist),
         &role_val,
         &protocol_val,
@@ -2272,9 +2326,30 @@ fn new_h3(tp: ?*c.PyTypeObject, args: ?*c.PyObject, kwds: ?*c.PyObject) callconv
         &early_data_obj,
         &remembered_tp_obj,
         &validation_token_obj,
+        &qpack_max_table_capacity_obj,
+        &qpack_blocked_streams_obj,
     ) == 0) return null;
     if (protocol_val != HTTP3) return py.raiseValue("protocol does not match this Connection subclass; construct zttp.Connection to choose by protocol");
     if (role_val != SERVER and role_val != CLIENT) return py.raiseValue("role must be zttp.SERVER or zttp.CLIENT");
+
+    const default_limits = core.h3.connection.Limits{};
+    const max_qpack_cap = @min(core.quic.varint.MAX, @as(u64, std.math.maxInt(usize)));
+    const qpack_cap = parseOptionalH3Varint(
+        qpack_max_table_capacity_obj,
+        @as(u64, default_limits.qpack_max_table_capacity),
+        max_qpack_cap,
+        "qpack_max_table_capacity must be a non-negative integer fitting in a QUIC varint",
+    ) orelse return null;
+    const qpack_blocked = parseOptionalH3Varint(
+        qpack_blocked_streams_obj,
+        default_limits.qpack_blocked_streams,
+        core.quic.varint.MAX,
+        "qpack_blocked_streams must be a non-negative integer fitting in a QUIC varint",
+    ) orelse return null;
+    const h3_limits = core.h3.connection.Limits{
+        .qpack_max_table_capacity = @intCast(qpack_cap),
+        .qpack_blocked_streams = qpack_blocked,
+    };
 
     var encoded_tp: std.ArrayListUnmanaged(u8) = .empty;
     defer encoded_tp.deinit(gpa);
@@ -2336,7 +2411,7 @@ fn new_h3(tp: ?*c.PyTypeObject, args: ?*c.PyObject, kwds: ?*c.PyObject) callconv
             py.decref(obj);
             return null;
         };
-        engine.* = .{ .h3 = .{ .config = config } };
+        engine.* = .{ .h3 = .{ .config = config, .limits = h3_limits } };
     } else if (role_val == CLIENT) {
         engine.* = .{ .h3 = buildClientH3(
             tp,
@@ -2353,6 +2428,7 @@ fn new_h3(tp: ?*c.PyTypeObject, args: ?*c.PyObject, kwds: ?*c.PyObject) callconv
             early_data_obj,
             remembered_tp_obj,
             validation_token_obj,
+            h3_limits,
         ) orelse {
             py.decref(obj);
             return null;
@@ -2380,6 +2456,7 @@ fn buildClientH3(
     early_data_obj: ?*c.PyObject,
     remembered_tp_obj: ?*c.PyObject,
     validation_token_obj: ?*c.PyObject,
+    limits: core.h3.connection.Limits,
 ) ?H3Engine {
     const random = optionalBytes32(random_obj, "random must be exactly 32 bytes") orelse return null;
     const ephemeral_seed = optionalBytes32(ephemeral_obj, "ephemeral_seed must be exactly 32 bytes") orelse return null;
@@ -2451,8 +2528,8 @@ fn buildClientH3(
         _ = c.PyErr_NoMemory();
         return null;
     };
-    h.* = H3Connection.init(gpa, q);
-    return .{ .qc = q, .h3 = h };
+    h.* = H3Connection.initWithLimits(gpa, q, limits);
+    return .{ .limits = limits, .qc = q, .h3 = h };
 }
 
 fn freeCertificateChain(certificates: [][]u8) void {
