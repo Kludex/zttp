@@ -1026,6 +1026,9 @@ const H3Engine = struct {
     /// are semantic, so each must reach the peer as its own packet, unlike the byte
     /// stream the H1/H2 data_to_send returns. The queue is cleared on success.
     fn dataToSend(self: *H3Engine) py.Object {
+        if (self.in_receive) {
+            return py.raise(exceptions.LocalProtocolError, "cannot re-enter an HTTP/3 connection during verify_certificate");
+        }
         const q = self.qc orelse return py.newList(0); // nothing built yet
         // Best effort: a lasting failure surfaces from the next receive or timeout.
         self.flushQueued() catch {};
@@ -1050,6 +1053,9 @@ const H3Engine = struct {
     /// Like dataToSend, but preserves the optional address key associated with each
     /// QUIC datagram so integrators can route migration/path-validation traffic.
     fn dataToSendWithAddresses(self: *H3Engine) py.Object {
+        if (self.in_receive) {
+            return py.raise(exceptions.LocalProtocolError, "cannot re-enter an HTTP/3 connection during verify_certificate");
+        }
         const q = self.qc orelse return py.newList(0);
         self.flushQueued() catch {}; // best effort, as in dataToSend
         const result_type = resultType(&outbound_datagram_type, "OutboundDatagram") orelse return null;

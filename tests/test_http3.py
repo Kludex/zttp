@@ -2399,6 +2399,8 @@ def test_http3_client_verify_certificate_callback_propagates_exceptions() -> Non
     def reenter(chain: list[bytes], host: bytes | None) -> None:
         for fn in (
             lambda: client_reenter.receive_datagram(b"", 3000),
+            lambda: client_reenter.data_to_send(),
+            lambda: client_reenter.data_to_send_with_addresses(),
             lambda: client_reenter.close(),
             lambda: client_reenter.handle_timeout(3000),
         ):
@@ -2415,7 +2417,7 @@ def test_http3_client_verify_certificate_callback_propagates_exceptions() -> Non
     server_reenter = make_server()
     assert transfer(client_reenter, server_reenter, 1000)
     assert transfer(server_reenter, client_reenter, 2000)
-    assert reentry_errors == ["blocked", "blocked", "blocked"]
+    assert reentry_errors == ["blocked"] * 5
     assert client_reenter.handshake_complete() is True
 
 
