@@ -201,6 +201,8 @@ fn verifyRsaPss(scheme: u16, modulus: []const u8, exponent: []const u8, msg: []c
     switch (modulus.len) {
         inline 128, 256, 384, 512 => |mlen| {
             if (signature.len != mlen) return error.SignatureVerificationFailed;
+            // std's EMSA_PSS_VERIFY asserts emLen == modulus_len, which requires bits >= 8*mlen - 6.
+            if (modulus[0] < 0x02) return error.UnsupportedCertificate;
             const pk = rsa.PublicKey.fromBytes(exponent, modulus) catch return error.UnsupportedCertificate;
             const sig_arr: [mlen]u8 = signature[0..mlen].*;
             switch (scheme) {
@@ -592,6 +594,16 @@ test "verifyCertificateVerify supports RSA-PSS SHA-256 and enforces pss_only and
     var bad_salt = sha256_params;
     bad_salt[bad_salt.len - 1] = 20;
     try testing.expectEqual(@as(?PssHash, null), parseRsaPssParams(&bad_salt));
+
+    // A 2041-bit modulus (256 bytes, top byte 0x01 < 0x02) must be rejected cleanly
+    // instead of tripping std's emLen == modulus_len assertion.
+    var short_mod_spki = spki;
+    // In spki: modulus bytes start at offset 33 (after 02 82 01 01 00).
+    // Replace top byte with 0x01 and clear middle bytes, keeping lowest byte 0x01 (odd).
+    @memset(short_mod_spki[33 .. 33 + 256], 0x00);
+    short_mod_spki[33] = 0x01;
+    short_mod_spki[33 + 255] = 0x01;
+    try testing.expectError(error.UnsupportedCertificate, verifyCertificateVerify(&short_mod_spki, SCHEME_RSA_PSS_RSAE_SHA256, th, &sig));
 }
 
 test "a tampered transcript hash fails verification" {

@@ -2393,6 +2393,31 @@ def test_http3_client_verify_certificate_callback_propagates_exceptions() -> Non
         transfer(server_bad_ret, client_bad_ret, 2000)
     assert client_bad_ret.handshake_complete() is False
 
+    # Re-entering the connection from inside verify_certificate is rejected cleanly.
+    reentry_errors: list[str] = []
+
+    def reenter(chain: list[bytes], host: bytes | None) -> None:
+        for fn in (
+            lambda: client_reenter.receive_datagram(b"", 3000),
+            lambda: client_reenter.close(),
+            lambda: client_reenter.handle_timeout(3000),
+        ):
+            with pytest.raises(zttp.LocalProtocolError, match="cannot re-enter"):
+                fn()
+            reentry_errors.append("blocked")
+
+    client_reenter = zttp.Connection(
+        zttp.CLIENT,
+        protocol=zttp.HTTP3,
+        server_name=b"example.test",
+        verify_certificate=reenter,
+    )
+    server_reenter = make_server()
+    assert transfer(client_reenter, server_reenter, 1000)
+    assert transfer(server_reenter, client_reenter, 2000)
+    assert reentry_errors == ["blocked", "blocked", "blocked"]
+    assert client_reenter.handshake_complete() is True
+
 
 def test_http3_client_verify_argument_validation() -> None:
     def noop(chain: list[bytes], host: bytes | None) -> None:

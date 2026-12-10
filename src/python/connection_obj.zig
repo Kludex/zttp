@@ -887,6 +887,9 @@ const H3Engine = struct {
     now: u64 = 0,
     /// A transient OutOfMemory left queued bytes unpacketised; next_timeout() asks for an immediate retry.
     retry_flush: bool = false,
+    /// Guards against a verify_certificate callback re-entering the connection while
+    /// onServerFlight holds borrowed slices into the CRYPTO buffer.
+    in_receive: bool = false,
 
     fn needsTicketStore(self: *const H3Engine) bool {
         const q = self.qc orelse return self.config != null;
@@ -895,6 +898,9 @@ const H3Engine = struct {
     }
 
     fn receiveDatagram(self: *H3Engine, dgram: []const u8, now: u64, peer_address: ?[]const u8) py.Object {
+        if (self.in_receive) {
+            return py.raise(exceptions.LocalProtocolError, "cannot re-enter an HTTP/3 connection during verify_certificate");
+        }
         if (self.h3) |h| {
             if (h.eventQueueFull()) {
                 return py.raise(
@@ -903,6 +909,8 @@ const H3Engine = struct {
                 );
             }
         }
+        self.in_receive = true;
+        defer self.in_receive = false;
         self.now = now;
         if (self.qc == null) {
             // Build the transport from the connection id in the client's first
@@ -1235,6 +1243,9 @@ const H3Engine = struct {
     /// Send a QUIC CONNECTION_CLOSE. By default this is an HTTP/3 application
     /// close; callers can request a transport close for QUIC transport errors.
     fn close(self: *H3Engine, app: bool, error_code: u64, reason: []const u8) py.Object {
+        if (self.in_receive) {
+            return py.raise(exceptions.LocalProtocolError, "cannot re-enter an HTTP/3 connection during verify_certificate");
+        }
         const q = self.qc orelse return py.raise(exceptions.LocalProtocolError, "no datagram received yet: the HTTP/3 connection is not established");
         q.close(app, error_code, reason) catch |e| switch (e) {
             error.OutOfMemory => return c.PyErr_NoMemory(),
@@ -1403,6 +1414,9 @@ const H3Engine = struct {
     }
 
     fn handleTimeout(self: *H3Engine, now: u64) py.Object {
+        if (self.in_receive) {
+            return py.raise(exceptions.LocalProtocolError, "cannot re-enter an HTTP/3 connection during verify_certificate");
+        }
         self.now = now;
         const q = self.qc orelse return py.none();
         q.onTimeout(now) catch |e| switch (e) {
