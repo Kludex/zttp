@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from typing import Final, Literal, TypeVar, final, overload
 
 from typing_extensions import Buffer, disjoint_base
@@ -331,6 +331,8 @@ class Connection:
         alpn: bytes | None = ...,
         server_name: bytes | None = ...,
         server_certificate: bytes | None = ...,
+        verify: bool = ...,
+        verify_certificate: Callable[[list[bytes], bytes | None], None] | None = ...,
         resumption: SessionResumption | None = ...,
         obfuscated_ticket_age: int = ...,
         early_data: bool = ...,

@@ -3,6 +3,7 @@ from __future__ import annotations
 import dataclasses
 import enum
 import pickle
+import ssl
 
 import pytest
 from typing_extensions import TypedDict
@@ -2031,14 +2032,19 @@ def test_http3_many_sequential_requests_on_one_connection() -> None:
 
 def test_http3_streaming_body_survives_intermediate_acks() -> None:
     client, server = handshake_pair()
+    assert transfer(server, client, 4000)
+
     req_stream = client.send_request(b"POST", b"/upload", b"3", [(b"host", b"example.test")])
     req_stream.send_data(b"first-")
     assert transfer(client, server, 5000)
-    assert transfer(server, client, 6000)
+    ack_deadline = server.next_timeout()
+    assert ack_deadline is not None
+    server.handle_timeout(ack_deadline)
+    assert transfer(server, client, ack_deadline + 1000)
 
     req_stream.send_data(b"second")
     req_stream.end_message()
-    assert transfer(client, server, 7000)
+    assert transfer(client, server, ack_deadline + 2000)
 
     events = drain_events(server)
     body = b"".join(e.data for e in events if isinstance(e, zttp.Data))
@@ -2293,3 +2299,148 @@ def test_http3_coalesces_response_frames_and_delays_standalone_acks() -> None:
     assert any(isinstance(e, zttp.Response) and e.status_code == 200 for e in events)
     assert b"".join(e.data for e in events if isinstance(e, zttp.Data)) == b"hello world"
     assert any(isinstance(e, zttp.EndOfMessage) for e in events)
+
+
+def test_http3_client_verify_false_completes_handshake() -> None:
+    client = zttp.Connection(zttp.CLIENT, protocol=zttp.HTTP3, server_name=b"example.test", verify=False)
+    server = make_server()
+
+    assert transfer(client, server, 1000)
+    assert transfer(server, client, 2000)
+    assert client.handshake_complete() is True
+    assert transfer(client, server, 3000)
+    assert server.handshake_complete() is True
+
+    client.send_request(b"GET", b"/insecure", b"3", [(b"host", b"example.test")], end_stream=True)
+    assert transfer(client, server, 4000)
+    req = next(e for e in drain_events(server) if isinstance(e, zttp.Request))
+    assert req.path == b"/insecure"
+
+
+def test_http3_client_verify_certificate_callback_accepts_and_receives_chain() -> None:
+    seen: list[tuple[list[bytes], bytes | None]] = []
+
+    def on_verify(chain: list[bytes], host: bytes | None) -> None:
+        seen.append((chain, host))
+
+    client = zttp.Connection(
+        zttp.CLIENT,
+        protocol=zttp.HTTP3,
+        server_name=b"example.test",
+        verify_certificate=on_verify,
+    )
+    server_config = SERVER_CONFIG.copy()
+    server_config["credentials"] = zttp.TlsCredentials(
+        certificates=(SERVER_PUBLIC_KEY, b"intermediate-cert"),
+        private_key=b"\x42" * 32,
+    )
+    server = zttp.Connection(zttp.SERVER, protocol=zttp.HTTP3, **server_config)
+
+    assert transfer(client, server, 1000)
+    assert transfer(server, client, 2000)
+    assert client.handshake_complete() is True
+    assert seen == [([SERVER_PUBLIC_KEY, b"intermediate-cert"], b"example.test")]
+
+    seen_no_sni: list[tuple[list[bytes], bytes | None]] = []
+
+    def on_verify_no_sni(chain: list[bytes], host: bytes | None) -> None:
+        seen_no_sni.append((chain, host))
+
+    client_no_sni = zttp.Connection(zttp.CLIENT, protocol=zttp.HTTP3, verify_certificate=on_verify_no_sni)
+    server2 = make_server()
+    assert transfer(client_no_sni, server2, 1000)
+    assert transfer(server2, client_no_sni, 2000)
+    assert seen_no_sni == [([SERVER_PUBLIC_KEY], None)]
+
+
+def test_http3_client_verify_certificate_callback_propagates_exceptions() -> None:
+    def reject(chain: list[bytes], host: bytes | None) -> None:
+        raise ssl.SSLCertVerificationError("untrusted issuer")
+
+    for peer_address in (None, b"127.0.0.1:4433"):
+        client = zttp.Connection(
+            zttp.CLIENT,
+            protocol=zttp.HTTP3,
+            server_name=b"example.test",
+            verify_certificate=reject,
+        )
+        server = make_server()
+        assert transfer(client, server, 1000)
+        dgrams = server.data_to_send()
+        if peer_address is None:
+            client.receive_datagram(dgrams[0], 2000)
+            with pytest.raises(ssl.SSLCertVerificationError, match="untrusted issuer"):
+                client.receive_datagram(dgrams[1], 2000)
+        else:
+            client.receive_datagram(dgrams[0], 2000, peer_address)
+            with pytest.raises(ssl.SSLCertVerificationError, match="untrusted issuer"):
+                client.receive_datagram(dgrams[1], 2000, peer_address)
+        assert client.handshake_complete() is False
+        assert client.is_closed() is True
+
+    def returns_bool(chain: list[bytes], host: bytes | None) -> None:
+        return False  # type: ignore[return-value]  # ty: ignore[invalid-return-type]
+
+    client_bad_ret = zttp.Connection(
+        zttp.CLIENT,
+        protocol=zttp.HTTP3,
+        server_name=b"example.test",
+        verify_certificate=returns_bool,
+    )
+    server_bad_ret = make_server()
+    assert transfer(client_bad_ret, server_bad_ret, 1000)
+    with pytest.raises(TypeError, match="verify_certificate callback must return None"):
+        transfer(server_bad_ret, client_bad_ret, 2000)
+    assert client_bad_ret.handshake_complete() is False
+
+    # Re-entering the connection from inside verify_certificate is rejected cleanly.
+    reentry_errors: list[str] = []
+
+    def reenter(chain: list[bytes], host: bytes | None) -> None:
+        for fn in (
+            lambda: client_reenter.receive_datagram(b"", 3000),
+            lambda: client_reenter.data_to_send(),
+            lambda: client_reenter.data_to_send_with_addresses(),
+            lambda: client_reenter.close(),
+            lambda: client_reenter.handle_timeout(3000),
+        ):
+            with pytest.raises(zttp.LocalProtocolError, match="cannot re-enter"):
+                fn()
+            reentry_errors.append("blocked")
+
+    client_reenter = zttp.Connection(
+        zttp.CLIENT,
+        protocol=zttp.HTTP3,
+        server_name=b"example.test",
+        verify_certificate=reenter,
+    )
+    server_reenter = make_server()
+    assert transfer(client_reenter, server_reenter, 1000)
+    assert transfer(server_reenter, client_reenter, 2000)
+    assert reentry_errors == ["blocked"] * 5
+    assert client_reenter.handshake_complete() is True
+
+
+def test_http3_client_verify_argument_validation() -> None:
+    def noop(chain: list[bytes], host: bytes | None) -> None:
+        return None  # pragma: no cover
+
+    with pytest.raises(TypeError, match="verify must be a bool"):
+        zttp.Connection(zttp.CLIENT, protocol=zttp.HTTP3, verify="no")  # ty: ignore[invalid-argument-type]
+    with pytest.raises(TypeError, match="verify_certificate must be callable"):
+        zttp.Connection(zttp.CLIENT, protocol=zttp.HTTP3, verify_certificate=123)  # ty: ignore[invalid-argument-type]
+    with pytest.raises(ValueError, match="verify=False cannot be combined"):
+        zttp.Connection(zttp.CLIENT, protocol=zttp.HTTP3, verify=False, server_certificate=SERVER_PUBLIC_KEY)
+    with pytest.raises(ValueError, match="verify=False cannot be combined"):
+        zttp.Connection(zttp.CLIENT, protocol=zttp.HTTP3, verify=False, verify_certificate=noop)
+    with pytest.raises(ValueError, match="pass either server_certificate or verify_certificate"):
+        zttp.Connection(
+            zttp.CLIENT,
+            protocol=zttp.HTTP3,
+            server_certificate=SERVER_PUBLIC_KEY,
+            verify_certificate=noop,
+        )
+    with pytest.raises(ValueError, match="verify is only valid for HTTP/3 clients"):
+        zttp.Connection(zttp.SERVER, protocol=zttp.HTTP3, verify=False, **SERVER_CONFIG)  # ty: ignore[no-matching-overload]
+    with pytest.raises(ValueError, match="verify_certificate is only valid for HTTP/3 clients"):
+        zttp.Connection(zttp.SERVER, protocol=zttp.HTTP3, verify_certificate=noop, **SERVER_CONFIG)  # ty: ignore[no-matching-overload]
