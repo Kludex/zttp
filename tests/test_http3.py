@@ -401,7 +401,7 @@ def test_http3_pinned_client_and_server_exchange_request() -> None:
     req = next(e for e in events if isinstance(e, zttp.Request))
     assert req.method == b"GET"
     assert req.path == b"/default"
-    assert any(isinstance(e, zttp.EndOfMessage) for e in events)
+    assert req.end_stream is True
 
 
 def test_http3_server_rejects_unverifiable_certificate() -> None:
@@ -1030,12 +1030,14 @@ def test_http3_stream_send_window_and_pending_bytes_track_backpressure() -> None
     assert stream.pending_bytes is None
 
     stream.send_response(200)
+    assert server.data_to_send()
     initial_window = stream.send_window
     assert isinstance(initial_window, int)
     assert initial_window > 0
     assert stream.pending_bytes == 0
 
     stream.send_data(b"x" * (initial_window + 1024))
+    assert server.data_to_send()
     assert isinstance(stream.send_window, int)
     assert stream.send_window < initial_window
     assert isinstance(stream.pending_bytes, int)
@@ -1088,6 +1090,7 @@ def test_http3_accepts_typed_transport_parameters() -> None:
     request = next(event for event in drain_events(server) if isinstance(event, zttp.Request))
     stream = server.stream(request.stream_id)
     stream.send_response(200, [(b"content-length", b"0")])
+    assert server.data_to_send()
     assert stream.send_window is not None
     assert 0 <= stream.send_window < 4096
 
@@ -2260,3 +2263,33 @@ def test_http3_client_ergonomics_handshake_end_stream_limits_and_headers() -> No
     assert transfer(server, client, 6000)
     drain_events(client)
     assert client.can_open_stream() is False
+
+
+def test_http3_coalesces_response_frames_and_delays_standalone_acks() -> None:
+    client, server = handshake_pair()
+    assert transfer(server, client, 4000)
+
+    req_stream = client.send_request(b"POST", b"/coalesce", b"3", [(b"host", b"example.test")])
+    req_stream.send_data(b"ping")
+    client_dgrams = client.data_to_send()
+    # Control SETTINGS + request HEADERS + DATA coalesce into 1 datagram.
+    assert len(client_dgrams) == 1
+    server.receive_datagram(client_dgrams[0], 5000)
+
+    # A single 1-RTT packet with no pending flow-control credit does not emit a standalone ACK.
+    assert server.data_to_send() == []
+
+    req = next(e for e in drain_events(server) if isinstance(e, zttp.Request))
+    rs = server.stream(req.stream_id)
+    rs.send_response(200, [(b"content-length", b"11")])
+    rs.send_data(b"hello world")
+    rs.end_message()
+
+    # Pending ACK + server SETTINGS + HEADERS + DATA + FIN all fit in 1 datagram.
+    server_dgrams = server.data_to_send()
+    assert len(server_dgrams) == 1
+    client.receive_datagram(server_dgrams[0], 6000)
+    events = drain_events(client)
+    assert any(isinstance(e, zttp.Response) and e.status_code == 200 for e in events)
+    assert b"".join(e.data for e in events if isinstance(e, zttp.Data)) == b"hello world"
+    assert any(isinstance(e, zttp.EndOfMessage) for e in events)

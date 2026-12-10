@@ -1003,7 +1003,7 @@ const H3Engine = struct {
     fn consumeData(self: *H3Engine, id: u64, length: u64) py.Object {
         const h = self.h3 orelse return py.raise(exceptions.LocalProtocolError, "no datagram received yet: the HTTP/3 connection is not established");
         h.consumeData(id, length) catch return py.raiseValue("unknown stream or length exceeds its unconsumed DATA");
-        return self.flush();
+        return self.checkReady();
     }
 
     /// The pending outbound datagrams (handshake flight, ACKs, response STREAM
@@ -1075,31 +1075,30 @@ const H3Engine = struct {
         return list;
     }
 
-    /// Drive a response onto `stream_id`, then packetise so the bytes surface in the
-    /// next data_to_send. Send requires 1-RTT keys (the handshake must be complete),
-    /// which flushSend enforces by no-op'ing until they exist.
+    /// Queue a response head onto `stream_id`; packetised lazily by `data_to_send`
+    /// so HEADERS + DATA + FIN and pending ACKs coalesce into a single datagram.
     fn sendResponse(self: *H3Engine, id: u64, status: u16, headers: []const events.Header) py.Object {
         const h = self.h3 orelse return py.raise(exceptions.LocalProtocolError, "no datagram received yet: the HTTP/3 connection is not established");
         h.sendResponse(id, status, headers) catch |e| return exceptions.raiseH3(e);
-        return self.flush();
+        return self.checkReady();
     }
 
     fn sendInformational(self: *H3Engine, id: u64, status: u16, headers: []const events.Header) py.Object {
         const h = self.h3 orelse return py.raise(exceptions.LocalProtocolError, "no datagram received yet: the HTTP/3 connection is not established");
         h.sendInformational(id, status, headers) catch |e| return exceptions.raiseH3(e);
-        return self.flush();
+        return self.checkReady();
     }
 
     fn sendData(self: *H3Engine, id: u64, data: []const u8) py.Object {
         const h = self.h3 orelse return py.raise(exceptions.LocalProtocolError, "no datagram received yet: the HTTP/3 connection is not established");
         h.sendData(id, data) catch |e| return exceptions.raiseH3(e);
-        return self.flush();
+        return self.checkReady();
     }
 
     fn endStream(self: *H3Engine, id: u64) py.Object {
         const h = self.h3 orelse return py.raise(exceptions.LocalProtocolError, "no datagram received yet: the HTTP/3 connection is not established");
         h.endStream(id) catch |e| return exceptions.raiseH3(e);
-        return self.flush();
+        return self.checkReady();
     }
 
     fn endMessage(self: *H3Engine, id: u64, trailers: []const events.Header) py.Object {
@@ -1109,38 +1108,38 @@ const H3Engine = struct {
         } else {
             h.sendTrailers(id, trailers) catch |e| return exceptions.raiseH3(e);
         }
-        return self.flush();
+        return self.checkReady();
     }
 
     fn sendTrailers(self: *H3Engine, id: u64, trailers: []const events.Header) py.Object {
         const h = self.h3 orelse return py.raise(exceptions.LocalProtocolError, "no datagram received yet: the HTTP/3 connection is not established");
         h.sendTrailers(id, trailers) catch |e| return exceptions.raiseH3(e);
-        return self.flush();
+        return self.checkReady();
     }
 
     /// Cancel a request stream with `error_code` (RFC 9114 4.4): RESET_STREAM the
-    /// response and STOP_SENDING the request, then packetise.
+    /// response and STOP_SENDING the request.
     fn resetStream(self: *H3Engine, id: u64, error_code: u64) py.Object {
         const h = self.h3 orelse return py.raise(exceptions.LocalProtocolError, "no datagram received yet: the HTTP/3 connection is not established");
         h.resetStream(id, error_code) catch |e| return exceptions.raiseH3(e);
-        return self.flush();
+        return self.checkReady();
     }
 
     /// Begin a graceful shutdown: send a GOAWAY. Servers announce the first request
     /// stream they will not process; clients announce the first push ID they will not
-    /// accept (RFC 9114 5.2), then packetise it.
+    /// accept (RFC 9114 5.2).
     fn shutdown(self: *H3Engine, stream_id: u64) py.Object {
         const h = self.h3 orelse return py.raise(exceptions.LocalProtocolError, "no datagram received yet: the HTTP/3 connection is not established");
         h.shutdown(stream_id) catch |e| return exceptions.raiseH3(e);
-        return self.flush();
+        return self.checkReady();
     }
 
     /// Open the control stream + SETTINGS now (RFC 9114 6.2.1), rather than lazily on
-    /// the first response, and packetise it. Mirrors H2's initiate_connection.
+    /// the first response. Mirrors H2's initiate_connection.
     fn initiate(self: *H3Engine) py.Object {
         const h = self.h3 orelse return py.raise(exceptions.LocalProtocolError, "no datagram received yet: the HTTP/3 connection is not established");
         h.initiateControl() catch |e| return exceptions.raiseH3(e);
-        return self.flush();
+        return self.checkReady();
     }
 
     fn challengePath(self: *H3Engine, peer_address: []const u8, data: []const u8) py.Object {
@@ -1148,7 +1147,7 @@ const H3Engine = struct {
         if (peer_address.len == 0) return py.raiseValue("peer_address must not be empty");
         if (data.len != 8) return py.raiseValue("path challenge data must be exactly 8 bytes");
         q.challengePathOn(data[0..8].*, peer_address) catch |e| return exceptions.raiseQuic(e);
-        return self.flush();
+        return self.checkReady();
     }
 
     fn usePeerConnectionId(self: *H3Engine, seq: u64) py.Object {
@@ -1214,7 +1213,7 @@ const H3Engine = struct {
             error.OutOfMemory => return c.PyErr_NoMemory(),
             else => return py.raiseValue("invalid local connection id sequence, retire_prior_to, value, or active connection id limit"),
         };
-        return self.flush();
+        return self.checkReady();
     }
 
     fn requestKeyUpdate(self: *H3Engine) py.Object {
@@ -1266,7 +1265,7 @@ const H3Engine = struct {
             error.OutOfMemory => return c.PyErr_NoMemory(),
             else => return py.raise(exceptions.LocalProtocolError, "cannot send a NEW_TOKEN before the HTTP/3 server handshake is confirmed, or the token is empty"),
         };
-        return self.flush();
+        return self.checkReady();
     }
 
     fn sessionTickets(self: *const H3Engine) py.Object {
@@ -1352,9 +1351,9 @@ const H3Engine = struct {
             _ = h3RaiseLocal(e);
             return null;
         };
-        const flushed = self.flush();
-        if (flushed == null) return null;
-        py.decref(flushed);
+        const ready = self.checkReady();
+        if (ready == null) return null;
+        py.decref(ready);
         return id;
     }
 
@@ -1368,12 +1367,10 @@ const H3Engine = struct {
         return h.canOpenStream();
     }
 
-    fn flush(self: *H3Engine) py.Object {
-        // AmplificationLimited is not an error: it means the unvalidated peer's 3x
-        // budget is spent, so the bytes stay queued and surface on a later flush once
-        // a Handshake packet validates the address. Treat it as a deferred no-send.
-        // A transient OutOfMemory keeps the bytes queued too; raising it would make the caller replay a done send.
-        self.flushQueued() catch |e| return exceptions.raiseQuic(e);
+    fn checkReady(self: *const H3Engine) py.Object {
+        if (self.qc) |q| {
+            if (q.receive_failure) |err| return exceptions.raiseQuic(err);
+        }
         return py.none();
     }
 
