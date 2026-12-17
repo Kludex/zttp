@@ -1,0 +1,43 @@
+name: CodSpeed
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  benchmarks:
+    name: Run benchmarks
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v6.0.2
+        with:
+          persist-credentials: false
+
+      - uses: mlugg/setup-zig@v2.2.1
+        with:
+          version: "0.16.0"
+
+      - uses: astral-sh/setup-uv@v8.1.0
+        with:
+          python-version: "3.13"
+          enable-cache: true
+
+      - name: Install dependencies
+        run: uv sync --locked --group dev --group bench
+        env:
+          HATCH_ZIG_BUILD_MODE: ReleaseSafe
+
+      - name: Run benchmarks
+        uses: CodSpeedHQ/action@v5.6.0
+        with:
+          mode: instrumentation
+          run: uv run --no-sync pytest benchmarks/ --codspeed
