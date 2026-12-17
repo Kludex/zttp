@@ -66,6 +66,7 @@ dev = [
     "ty",
 ]
 bench = [
+    "pytest-codspeed>=5",
     "httptools",
     "h11",
     "h2",
