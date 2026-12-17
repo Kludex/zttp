@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sys
 from collections.abc import Callable
 
 import pytest
@@ -400,3 +401,124 @@ def test_send_response_version_1_1_even_for_http_1_0_request() -> None:
     assert isinstance(conn.next_event(), zttp.Request)
     conn.send_response(200, [(b"Content-Length", b"0")])
     assert conn.data_to_send() == b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+
+
+def test_fixed_length_bytes_passthrough_and_keep_alive_reuse() -> None:
+    conn = zttp.Connection(zttp.SERVER)
+    body1 = b"a" * 4096
+    body2_a = b"b" * 2048
+    body2_b = b"c" * 2048
+
+    conn.receive_data(b"GET /one HTTP/1.1\r\nHost: example.com\r\n\r\n")
+    list(drain(conn))
+    conn.send_response(200, [(b"Content-Length", str(len(body1)).encode())])
+    assert conn.data_to_send() == b"HTTP/1.1 200 OK\r\nContent-Length: 4096\r\n\r\n"
+    conn.send_data(body1)
+    conn.send_data(b"")
+    out1 = conn.data_to_send()
+    assert out1 is body1
+    conn.end_message()
+    assert conn.data_to_send() == b""
+
+    conn.start_next_cycle()
+    conn.receive_data(b"GET /two HTTP/1.1\r\nHost: example.com\r\n\r\n")
+    list(drain(conn))
+    conn.send_response(200, [(b"Content-Length", str(len(body2_a) + len(body2_b)).encode())])
+    assert conn.data_to_send() == b"HTTP/1.1 200 OK\r\nContent-Length: 4096\r\n\r\n"
+    conn.send_data(body2_a)
+    assert conn.data_to_send() is body2_a
+    conn.send_data(body2_b)
+    assert conn.data_to_send() is body2_b
+    conn.end_message()
+    assert conn.data_to_send() == b""
+
+
+def test_fixed_length_passthrough_flushes_on_subsequent_writes_without_drain() -> None:
+    conn = zttp.Connection(zttp.SERVER)
+    part1 = b"hello "
+    part2 = b"world"
+
+    conn.send_response(200, [(b"Content-Length", b"11")])
+    assert conn.data_to_send() == b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n"
+    conn.send_data(part1)
+    conn.send_data(part2)
+    conn.end_message()
+    assert conn.data_to_send() == b"hello world"
+
+    conn.send_response(200, [(b"Content-Length", b"5")])
+    assert conn.data_to_send() == b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n"
+    conn.send_data(b"first")
+    conn.end_message()
+    conn.send_informational(100)
+    conn.send_response(200, [(b"Content-Length", b"0")])
+    conn.end_message()
+    assert conn.data_to_send() == (b"firstHTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+
+
+def test_fixed_length_passthrough_flushes_before_next_request() -> None:
+    conn = zttp.Connection(zttp.CLIENT)
+    conn.send_request(b"POST", b"/1", b"1.1", [(b"Host", b"example.com"), (b"Content-Length", b"5")])
+    assert conn.data_to_send() == b"POST /1 HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\n\r\n"
+    conn.send_data(b"hello")
+    conn.end_message()
+    conn.send_request(b"GET", b"/2", b"1.1", [(b"Host", b"example.com")])
+    conn.end_message()
+    assert conn.data_to_send() == b"helloGET /2 HTTP/1.1\r\nHost: example.com\r\n\r\n"
+
+
+def test_fixed_length_passthrough_copies_mutable_buffers_and_bytes_subclasses() -> None:
+    class CustomBytes(bytes):
+        pass
+
+    conn = zttp.Connection(zttp.SERVER)
+    conn.send_response(200, [(b"Content-Length", b"5")])
+    conn.data_to_send()
+    mutable = bytearray(b"hello")
+    conn.send_data(mutable)
+    mutable[:] = b"XXXXX"
+    conn.end_message()
+    assert conn.data_to_send() == b"hello"
+
+    conn.send_response(200, [(b"Content-Length", b"5")])
+    conn.data_to_send()
+    sub = CustomBytes(b"world")
+    conn.send_data(sub)
+    conn.end_message()
+    out = conn.data_to_send()
+    assert out == b"world"
+    assert type(out) is bytes
+
+
+def test_fixed_length_passthrough_errors_preserve_state() -> None:
+    conn = zttp.Connection(zttp.SERVER)
+    conn.send_response(200, [(b"Content-Length", b"5")])
+    conn.data_to_send()
+
+    with pytest.raises(zttp.LocalProtocolError, match="more body than the declared Content-Length"):
+        conn.send_data(b"too long")
+
+    first = b"abc"
+    conn.send_data(first)
+    with pytest.raises(zttp.LocalProtocolError, match="ended before the declared Content-Length"):
+        conn.end_message()
+    with pytest.raises(zttp.LocalProtocolError, match="more body than the declared Content-Length"):
+        conn.send_data(b"def")
+    assert conn.data_to_send() == b"abc"
+
+    rest = b"de"
+    conn.send_data(rest)
+    assert conn.data_to_send() is rest
+    conn.end_message()
+    assert conn.data_to_send() == b""
+
+
+def test_fixed_length_passthrough_releases_reference_on_dealloc() -> None:
+    body = b"z" * 4096
+    conn = zttp.Connection(zttp.SERVER)
+    conn.send_response(200, [(b"Content-Length", str(len(body)).encode())])
+    conn.data_to_send()
+    before = sys.getrefcount(body)
+    conn.send_data(body)
+    assert sys.getrefcount(body) == before + 1
+    del conn
+    assert sys.getrefcount(body) == before

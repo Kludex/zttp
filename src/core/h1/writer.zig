@@ -262,6 +262,24 @@ pub const Writer = struct {
         };
     }
 
+    /// Whether a caller-owned fixed-length body buffer may bypass `out` and be
+    /// accounted for directly via `accountBodyLength`.
+    pub fn canPassthroughData(self: *const Writer) bool {
+        return self.state == .body_length and self.out.items.len == 0;
+    }
+
+    /// Advance fixed-length body accounting for bytes retained outside `out`.
+    pub fn accountBodyLength(self: *Writer, len: usize) WriteError!void {
+        if (self.state != .body_length) return error.NoBodyAllowed;
+        if (len > self.body_remaining) return error.BodyTooLong;
+        self.body_remaining -= len;
+    }
+
+    /// Append already-accounted bytes to the pending wire buffer.
+    pub fn appendRaw(self: *Writer, data: []const u8) WriteError!void {
+        try self.w(data);
+    }
+
     fn w(self: *Writer, s: []const u8) WriteError!void {
         try self.out.appendSlice(self.gpa, s);
     }
@@ -842,4 +860,41 @@ test "send rejects empty Content-Length" {
 
     const whitespace = [_]Header{.{ .name = "Content-Length", .value = "   " }};
     try t.expectError(error.InvalidField, wr.sendResponse("1.1", 200, "OK", &whitespace, "GET"));
+}
+
+test "fixed-length passthrough accounts for body length without buffering" {
+    var wr = Writer.init(t.allocator);
+    defer wr.deinit();
+    const hdrs = [_]Header{.{ .name = "Content-Length", .value = "5" }};
+    try wr.sendResponse("1.1", 200, "OK", &hdrs, "GET");
+    try t.expect(!wr.canPassthroughData()); // head still buffered
+    wr.clear();
+    try t.expect(wr.canPassthroughData());
+
+    try wr.accountBodyLength(2);
+    try t.expectEqual(@as(usize, 0), wr.pending().len);
+    try t.expectError(error.BodyTooLong, wr.accountBodyLength(4));
+    try t.expectError(error.BodyTooShort, wr.endMessage(&.{}));
+
+    try wr.accountBodyLength(3);
+    try wr.endMessage(&.{});
+    try t.expect(!wr.canPassthroughData());
+    try t.expectError(error.NoBodyAllowed, wr.accountBodyLength(1));
+}
+
+test "appendRaw flushes retained bytes into the wire buffer" {
+    try t.checkAllAllocationFailures(t.allocator, struct {
+        fn run(gpa: std.mem.Allocator) !void {
+            var wr = Writer.init(gpa);
+            defer wr.deinit();
+            const hdrs = [_]Header{.{ .name = "Content-Length", .value = "5" }};
+            try wr.sendResponse("1.1", 200, "OK", &hdrs, "GET");
+            wr.clear();
+            try wr.accountBodyLength(2);
+            try wr.appendRaw("ab");
+            try wr.sendData("cde");
+            try wr.endMessage(&.{});
+            try t.expectEqualStrings("abcde", wr.pending());
+        }
+    }.run, .{});
 }
