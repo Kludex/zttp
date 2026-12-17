@@ -140,6 +140,48 @@ const PendingInput = struct {
     }
 };
 
+/// Zero-copy output path: retains a caller-owned immutable `bytes` object for
+/// a fixed-length HTTP/1.1 body so `data_to_send()` can hand it back directly
+/// without copying into or out of `Writer.out`.
+const PendingOutput = struct {
+    owner: py.Object = null,
+    bytes: []const u8 = &.{},
+
+    fn hasData(self: *const PendingOutput) bool {
+        return self.owner != null;
+    }
+
+    fn retain(self: *PendingOutput, owner: py.Object, bytes: []const u8) void {
+        std.debug.assert(owner != null);
+        std.debug.assert(bytes.len > 0);
+        std.debug.assert(self.owner == null);
+        py.incref(owner);
+        self.owner = owner;
+        self.bytes = bytes;
+    }
+
+    fn take(self: *PendingOutput) ?py.Object {
+        const out = self.owner orelse return null;
+        self.owner = null;
+        self.bytes = &.{};
+        return out;
+    }
+
+    fn flushInto(self: *PendingOutput, writer: *Writer) core.h1.writer.WriteError!void {
+        if (self.owner == null) return;
+        try writer.appendRaw(self.bytes);
+        py.decref(self.owner);
+        self.owner = null;
+        self.bytes = &.{};
+    }
+
+    fn deinit(self: *PendingOutput) void {
+        py.xdecref(self.owner);
+        self.owner = null;
+        self.bytes = &.{};
+    }
+};
+
 /// Per-message HTTP/1 adapter state. The request method is retained across an
 /// early start_next_cycle so a delayed response still gets HEAD/CONNECT
 /// framing, while `active_this_cycle` distinguishes that owed response from a
@@ -525,6 +567,9 @@ const H1Engine = struct {
     /// Single-copy body path: retains a Python-owned Content-Length body span
     /// outside the reader until next_event can materialise it directly.
     pending: PendingInput = .{},
+    /// Zero-copy output path: retains a Python-owned Content-Length body bytes
+    /// object outside the writer until data_to_send can hand it back directly.
+    pending_out: PendingOutput = .{},
 
     /// The writer, created on first use, or null with a Python error set.
     fn ensureWriter(self: *H1Engine) ?*Writer {
@@ -597,6 +642,19 @@ const H1Engine = struct {
         return if (self.feedData(data, stable_owner)) py.none() else null;
     }
 
+    fn sendData(self: *H1Engine, data: []const u8, stable_owner: py.Object) py.Object {
+        const w = self.ensureWriter() orelse return null;
+        if (data.len == 0 and w.state == .body_length) return py.none();
+        if (stable_owner != null and data.len > 0 and !self.pending_out.hasData() and w.canPassthroughData()) {
+            w.accountBodyLength(data.len) catch |err| return raiseWrite(err);
+            self.pending_out.retain(stable_owner, data);
+            return py.none();
+        }
+        self.pending_out.flushInto(w) catch |err| return raiseWrite(err);
+        w.sendData(data) catch |err| return raiseWrite(err);
+        return py.none();
+    }
+
     fn deinit(self: *H1Engine) void {
         self.reader.deinit();
         if (self.writer) |w| {
@@ -605,6 +663,7 @@ const H1Engine = struct {
         }
         self.message.deinit();
         self.pending.deinit();
+        self.pending_out.deinit();
     }
 };
 
@@ -3177,6 +3236,10 @@ fn send_request(self_obj: ?*c.PyObject, args: ?*c.PyObject) callconv(.c) py.Obje
                 );
             }
             const offered: py.Object = if (offers_upgrade) combinedUpgrade(hdrs.headers) orelse return null else null;
+            e.pending_out.flushInto(w) catch |err| {
+                py.xdecref(offered);
+                return raiseWrite(err);
+            };
             w.sendRequest(mb, tb, vb, hdrs.headers) catch |err| {
                 py.xdecref(offered);
                 return raiseWrite(err);
@@ -3331,6 +3394,7 @@ fn send_response(self_obj: ?*c.PyObject, args: ?*c.PyObject) callconv(.c) py.Obj
 
     const rb = core.h1.writer.reasonPhrase(@intCast(status));
     const w = e.ensureWriter() orelse return null;
+    e.pending_out.flushInto(w) catch |err| return raiseWrite(err);
     w.sendResponse("1.1", @intCast(status), rb, header_slice, e.message.framingMethod()) catch |err| return raiseWrite(err);
     if (core.h1.connection.connectionHasClose(header_slice)) e.message.should_close = true;
     if (status >= 200 or status == 101) e.message.unanswered -|= 1;
@@ -3351,6 +3415,7 @@ fn send_informational(self_obj: ?*c.PyObject, args: ?*c.PyObject) callconv(.c) p
     if (status < 100 or status > 199) return py.raiseValue("informational status code must be in 100..199");
     if (status == 101) return py.raiseValue("101 Switching Protocols is a terminal upgrade response, not interim");
     const w = e.ensureWriter() orelse return null;
+    e.pending_out.flushInto(w) catch |err| return raiseWrite(err);
     if (hdrs_seq == null or py.isNone(hdrs_seq)) {
         w.sendInformational(@intCast(status), &.{}) catch |err| return raiseWrite(err);
     } else {
@@ -3368,9 +3433,7 @@ fn send_data(self_obj: ?*c.PyObject, arg: ?*c.PyObject) callconv(.c) py.Object {
     const e = h1(self) orelse return null; // HTTP/2 sends body via a Stream
     var data = py.BorrowedBuffer.init(arg) orelse return null;
     defer data.deinit();
-    const w = e.ensureWriter() orelse return null;
-    w.sendData(data.bytes) catch |err| return raiseWrite(err);
-    return py.none();
+    return e.sendData(data.bytes, data.stable_owner);
 }
 
 fn end_message(self_obj: ?*c.PyObject, args: ?*c.PyObject) callconv(.c) py.Object {
@@ -3379,6 +3442,7 @@ fn end_message(self_obj: ?*c.PyObject, args: ?*c.PyObject) callconv(.c) py.Objec
     var hdrs_seq: ?*c.PyObject = null;
     if (c.PyArg_ParseTuple(args, "|O", &hdrs_seq) == 0) return null;
     const w = e.ensureWriter() orelse return null;
+    std.debug.assert(!e.pending_out.hasData() or w.state != .body_chunked);
     if (hdrs_seq == null or py.isNone(hdrs_seq)) {
         w.endMessage(&.{}) catch |err| return raiseWrite(err);
     } else {
@@ -3395,7 +3459,13 @@ fn data_to_send(self_obj: ?*c.PyObject, _: ?*c.PyObject) callconv(.c) py.Object 
     const engine = self.engine orelse return py.raiseRuntime("connection is closed");
     const pending = switch (engine.*) {
         .h2 => |*e| e.writer.pending(),
-        .h1 => |*e| if (e.writer) |w| w.pending() else "",
+        .h1 => |*e| blk: {
+            if (e.pending_out.take()) |out| {
+                std.debug.assert(e.writer == null or e.writer.?.pending().len == 0);
+                return out;
+            }
+            break :blk if (e.writer) |w| w.pending() else "";
+        },
         .h3 => |*e| return e.dataToSend(),
     };
     const out = py.fromBytes(pending);
