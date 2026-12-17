@@ -611,7 +611,7 @@ def test_h3_handshake(benchmark: BenchmarkFixture) -> None:
 
 
 def test_h3_roundtrip_get(benchmark: BenchmarkFixture) -> None:
-    def roundtrip(client: zttp.H3Connection, server: zttp.H3Connection, ts: int) -> None:
+    def roundtrip(client: zttp.H3Connection, server: zttp.H3Connection, ts: int, *, verify: bool = False) -> None:
         client.send_request(
             b"GET",
             b"/api/v1/users/12345?include=profile",
@@ -629,28 +629,38 @@ def test_h3_roundtrip_get(benchmark: BenchmarkFixture) -> None:
                 stream.end_message()
         for dgram in server.data_to_send():
             client.receive_datagram(dgram, ts)
-        while client.next_event() is not zttp.NEED_DATA:
-            pass
+        saw_response = False
+        saw_eom = False
+        while (ev := client.next_event()) is not zttp.NEED_DATA:
+            if verify:
+                if isinstance(ev, zttp.Response) and ev.status_code == 200:
+                    saw_response = True
+                elif isinstance(ev, zttp.EndOfMessage):
+                    saw_eom = True
+        if verify:
+            assert saw_response and saw_eom
 
     def setup() -> tuple[tuple[zttp.H3Connection, zttp.H3Connection, int], dict[str, object]]:
         client, server, now = _h3_handshake_pair()
-        roundtrip(client, server, now + 100)
+        roundtrip(client, server, now + 100, verify=True)
         return (client, server, now + 100), {}
 
     def run(client: zttp.H3Connection, server: zttp.H3Connection, now: int) -> None:
         for i in range(1, 33):
             roundtrip(client, server, now + i * 100)
 
-    benchmark.pedantic(run, setup=setup, rounds=20, warmup_rounds=1)
+    benchmark.pedantic(run, setup=setup)
 
 
 def test_h3_roundtrip_response_body_16k(benchmark: BenchmarkFixture) -> None:
     body = b"x" * 16_384
     resp_headers = [(b"content-length", str(len(body)).encode())]
 
-    def roundtrip(client: zttp.H3Connection, server: zttp.H3Connection, ts: int) -> None:
+    def roundtrip(client: zttp.H3Connection, server: zttp.H3Connection, ts: int, *, verify: bool = False) -> None:
         client.send_request(b"GET", b"/asset", b"3", [(b"host", b"bench.test")], end_stream=True)
         done = False
+        saw_response = False
+        received = 0
         while not done:
             c2s = client.data_to_send()
             for dgram in c2s:
@@ -665,16 +675,23 @@ def test_h3_roundtrip_response_body_16k(benchmark: BenchmarkFixture) -> None:
             for dgram in s2c:
                 client.receive_datagram(dgram, ts)
             while (ev := client.next_event()) is not zttp.NEED_DATA:
+                if verify:
+                    if isinstance(ev, zttp.Response) and ev.status_code == 200:
+                        saw_response = True
+                    elif isinstance(ev, zttp.Data):
+                        received += len(ev.data)
                 if isinstance(ev, zttp.EndOfMessage):
                     done = True
+        if verify:
+            assert saw_response and received == len(body)
 
     def setup() -> tuple[tuple[zttp.H3Connection, zttp.H3Connection, int], dict[str, object]]:
         client, server, now = _h3_handshake_pair()
-        roundtrip(client, server, now + 100)
+        roundtrip(client, server, now + 100, verify=True)
         return (client, server, now + 100), {}
 
     def run(client: zttp.H3Connection, server: zttp.H3Connection, now: int) -> None:
         for i in range(1, 5):
             roundtrip(client, server, now + i * 100)
 
-    benchmark.pedantic(run, setup=setup, rounds=20, warmup_rounds=1)
+    benchmark.pedantic(run, setup=setup)
