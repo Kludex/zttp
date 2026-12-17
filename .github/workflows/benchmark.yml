@@ -39,5 +39,5 @@ jobs:
       - name: Run benchmarks
         uses: CodSpeedHQ/action@v5.6.0
         with:
-          mode: instrumentation
+          mode: simulation
           run: uv run --no-sync pytest benchmarks/ --codspeed
