@@ -296,6 +296,10 @@ pub const Writer = struct {
     /// Append a chunk-framed payload (and optional terminating 0-chunk) retained
     /// outside `out` to the pending wire buffer, rolling back on OOM.
     pub fn appendChunkedRaw(self: *Writer, data: []const u8, end_chunked: bool) WriteError!void {
+        if (data.len == 0) {
+            if (end_chunked) try self.w("0\r\n\r\n");
+            return;
+        }
         const start = self.out.items.len;
         errdefer self.out.shrinkRetainingCapacity(start);
         var size_buf: [18]u8 = undefined;

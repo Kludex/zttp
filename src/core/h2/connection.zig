@@ -1064,9 +1064,9 @@ pub const Connection = struct {
         // `writer.out`), frame directly from `data` into `writer` instead of
         // copying through `s.send_pending`. Only bytes beyond the current send
         // windows are parked.
-        const aliases_writer = writer.out.items.len != 0 and
+        const aliases_writer = writer.out.capacity != 0 and
             @intFromPtr(data.ptr) >= @intFromPtr(writer.out.items.ptr) and
-            @intFromPtr(data.ptr) < @intFromPtr(writer.out.items.ptr) + writer.out.items.len;
+            @intFromPtr(data.ptr) < @intFromPtr(writer.out.items.ptr) + writer.out.capacity;
         if (s.send_pending.items.len == 0 and data.len != 0 and !aliases_writer) {
             const window_room = @min(@as(i64, s.send_window), @as(i64, self.conn_send_window));
             const immediate: usize = if (window_room <= 0) 0 else @min(data.len, @as(usize, @intCast(window_room)));
