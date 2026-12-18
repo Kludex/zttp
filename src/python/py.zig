@@ -158,6 +158,20 @@ pub fn fromBytes(s: []const u8) Object {
     return c.PyBytes_FromStringAndSize(s.ptr, @intCast(s.len));
 }
 
+/// Allocate an uninitialized Python `bytes` object of length `len` and return
+/// both the object and a writable slice into its buffer.
+pub fn allocBytes(len: usize) ?struct { obj: Object, buf: []u8 } {
+    const size = std.math.cast(ssize, len) orelse {
+        _ = c.PyErr_NoMemory();
+        return null;
+    };
+    const obj = c.PyBytes_FromStringAndSize(null, size);
+    if (obj == null) return null;
+    if (len == 0) return .{ .obj = obj, .buf = &.{} };
+    const ptr: [*]u8 = @ptrCast(c.PyBytes_AsString(obj));
+    return .{ .obj = obj, .buf = ptr[0..len] };
+}
+
 /// Borrow the contents of a Python `bytes` object for the active call.
 pub fn asBytes(o: Object) ?[]const u8 {
     var ptr: [*c]u8 = undefined;

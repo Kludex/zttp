@@ -268,6 +268,12 @@ pub const Writer = struct {
         return self.state == .body_length and self.out.items.len == 0;
     }
 
+    /// Whether a caller-owned chunked body buffer may bypass `out` and be framed
+    /// directly into the output allocation on drain.
+    pub fn canPassthroughChunked(self: *const Writer) bool {
+        return self.state == .body_chunked and self.out.items.len == 0;
+    }
+
     /// Advance fixed-length body accounting for bytes retained outside `out`.
     pub fn accountBodyLength(self: *Writer, len: usize) WriteError!void {
         if (self.state != .body_length) return error.NoBodyAllowed;
@@ -275,9 +281,28 @@ pub const Writer = struct {
         self.body_remaining -= len;
     }
 
+    /// Complete a chunked message whose terminating `0\r\n\r\n` is carried by a
+    /// retained chunk outside `out`.
+    pub fn finishChunked(self: *Writer) void {
+        std.debug.assert(self.state == .body_chunked);
+        self.state = .idle;
+    }
+
     /// Append already-accounted bytes to the pending wire buffer.
     pub fn appendRaw(self: *Writer, data: []const u8) WriteError!void {
         try self.w(data);
+    }
+
+    /// Append a chunk-framed payload (and optional terminating 0-chunk) retained
+    /// outside `out` to the pending wire buffer, rolling back on OOM.
+    pub fn appendChunkedRaw(self: *Writer, data: []const u8, end_chunked: bool) WriteError!void {
+        const start = self.out.items.len;
+        errdefer self.out.shrinkRetainingCapacity(start);
+        var size_buf: [18]u8 = undefined;
+        const size = std.fmt.bufPrint(&size_buf, "{x}\r\n", .{data.len}) catch unreachable;
+        try self.w(size);
+        try self.w(data);
+        try self.w(if (end_chunked) "\r\n0\r\n\r\n" else "\r\n");
     }
 
     fn w(self: *Writer, s: []const u8) WriteError!void {
@@ -895,6 +920,29 @@ test "appendRaw flushes retained bytes into the wire buffer" {
             try wr.sendData("cde");
             try wr.endMessage(&.{});
             try t.expectEqualStrings("abcde", wr.pending());
+        }
+    }.run, .{});
+}
+
+test "appendChunkedRaw flushes retained chunk and optional terminator atomically" {
+    const big = [_]u8{'a'} ** 4096;
+    try t.checkAllAllocationFailures(t.allocator, struct {
+        fn run(gpa: std.mem.Allocator) !void {
+            var wr = Writer.init(gpa);
+            defer wr.deinit();
+            const hdrs = [_]Header{.{ .name = "Transfer-Encoding", .value = "chunked" }};
+            try wr.sendResponse("1.1", 200, "OK", &hdrs, "GET");
+            try t.expect(!wr.canPassthroughChunked());
+            wr.clear();
+            try t.expect(wr.canPassthroughChunked());
+            wr.finishChunked();
+            try t.expect(!wr.canPassthroughChunked());
+            wr.appendChunkedRaw(&big, true) catch |err| {
+                // OOM rolls back any partial prefix written into `out`.
+                try t.expectEqual(@as(usize, 0), wr.pending().len);
+                return err;
+            };
+            try t.expectEqualStrings("1000\r\n" ++ big ++ "\r\n0\r\n\r\n", wr.pending());
         }
     }.run, .{});
 }

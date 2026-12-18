@@ -1059,6 +1059,62 @@ pub const Connection = struct {
         // protocol error, not a null-optional trap.
         const s = self.streams.getPtr(id) orelse return error.LocalProtocol;
         if (s.send_end_pending or s.state == .half_closed_local or s.state == .closed) return error.LocalProtocol;
+
+        // When nothing is parked on this stream (and `data` does not alias
+        // `writer.out`), frame directly from `data` into `writer` instead of
+        // copying through `s.send_pending`. Only bytes beyond the current send
+        // windows are parked.
+        const aliases_writer = writer.out.items.len != 0 and
+            @intFromPtr(data.ptr) >= @intFromPtr(writer.out.items.ptr) and
+            @intFromPtr(data.ptr) < @intFromPtr(writer.out.items.ptr) + writer.out.items.len;
+        if (s.send_pending.items.len == 0 and data.len != 0 and !aliases_writer) {
+            const window_room = @min(@as(i64, s.send_window), @as(i64, self.conn_send_window));
+            const immediate: usize = if (window_room <= 0) 0 else @min(data.len, @as(usize, @intCast(window_room)));
+            if (immediate < data.len) {
+                s.send_pending.ensureUnusedCapacity(self.gpa, data.len - immediate) catch return error.OutOfMemory;
+            }
+            const saved_out_len = writer.out.items.len;
+            const saved_stream_window = s.send_window;
+            const saved_conn_window = self.conn_send_window;
+            const max_frame = writer.peerMaxFrame();
+            var off: usize = 0;
+            while (off < immediate) {
+                const remaining = immediate - off;
+                const chunk: usize = @intCast(@min(@as(usize, max_frame), remaining));
+                const last = off + chunk == data.len;
+                const end = last and end_stream;
+                writer.writeDataFrame(id, data[off .. off + chunk], end) catch |err| {
+                    if (err == error.OutOfMemory) {
+                        s.send_pending.appendSlice(self.gpa, data[off..]) catch {
+                            writer.out.shrinkRetainingCapacity(saved_out_len);
+                            s.send_window = saved_stream_window;
+                            self.conn_send_window = saved_conn_window;
+                            return error.OutOfMemory;
+                        };
+                        if (end_stream) s.send_end_pending = true;
+                        return err;
+                    }
+                    writer.out.shrinkRetainingCapacity(saved_out_len);
+                    s.send_window = saved_stream_window;
+                    self.conn_send_window = saved_conn_window;
+                    return err;
+                };
+                s.send_window -= @intCast(chunk);
+                self.conn_send_window -= @intCast(chunk);
+                off += chunk;
+                if (end) {
+                    s.sendApply(true);
+                    self.maybeEvictDone(id);
+                    return;
+                }
+            }
+            if (off < data.len) {
+                s.send_pending.appendSliceAssumeCapacity(data[off..]);
+                if (end_stream) s.send_end_pending = true;
+            }
+            return;
+        }
+
         if (data.len != 0) s.send_pending.appendSlice(self.gpa, data) catch return error.OutOfMemory;
         if (end_stream) s.send_end_pending = true;
         try self.flushStream(writer, id);
@@ -2800,6 +2856,84 @@ test "DATA flushing can resume after each writer allocation failure" {
     }
     try testing.expect(failures >= 2);
     try testing.expect(failures_after_a_frame >= 1);
+}
+
+test "sendStreamData rolls back atomically when parking excess bytes hits connection OOM" {
+    var failing = testing.FailingAllocator.init(testing.allocator, .{});
+    var conn = Connection.init(failing.allocator(), .client);
+    defer conn.deinit();
+    var writer = writer_mod.Writer.init(testing.allocator, .client);
+    defer writer.deinit();
+    try writer.sendPreface(&.{});
+    const id = try writer.sendRequest("POST", "/", "https", "example.org", &.{}, false);
+    try conn.registerSendStream(id);
+    // Shrink stream send window to 5 bytes so an 11-byte write must park 6 bytes.
+    conn.streams.getPtr(id).?.send_window = 5;
+
+    const out_before = writer.pending().len;
+    failing.fail_index = failing.alloc_index;
+    failing.resize_fail_index = failing.resize_index;
+    try testing.expectError(error.OutOfMemory, conn.sendStreamData(&writer, id, "hello world", true));
+    // Nothing emitted, windows untouched, nothing lost or partially committed.
+    try testing.expectEqual(out_before, writer.pending().len);
+    try testing.expectEqual(@as(i32, 5), conn.streams.getPtr(id).?.send_window);
+    try testing.expectEqual(@as(i32, 65535), conn.connSendWindow());
+    try testing.expectEqual(@as(?usize, 0), conn.streamPendingBytes(id));
+
+    // Retrying once memory is available sends the prefix and parks the tail cleanly.
+    failing.fail_index = std.math.maxInt(usize);
+    failing.resize_fail_index = std.math.maxInt(usize);
+    try conn.sendStreamData(&writer, id, "hello world", true);
+    try testing.expectEqual(@as(?usize, 6), conn.streamPendingBytes(id));
+    conn.streams.getPtr(id).?.send_window += 6;
+    try conn.flushSendable(&writer);
+    try testing.expect(!conn.hasPendingSend());
+
+    var peer = Connection.init(testing.allocator, .server);
+    defer peer.deinit();
+    try peer.feed(writer.pending());
+    var received: std.ArrayList(u8) = .empty;
+    defer received.deinit(testing.allocator);
+    var endings: usize = 0;
+    while (true) {
+        switch (try peer.nextEvent()) {
+            .need_data => break,
+            .data => |d| try received.appendSlice(testing.allocator, d.data),
+            .end_of_message => endings += 1,
+            .settings, .request => {},
+            else => return error.TestUnexpectedResult,
+        }
+    }
+    try testing.expectEqualStrings("hello world", received.items);
+    try testing.expectEqual(@as(usize, 1), endings);
+}
+
+test "sendStreamData rolls back already-framed prefix when both writer and parking hit OOM" {
+    const body = [_]u8{'x'} ** 32768; // 2 max-size frames (16384 each)
+    var writer_fail = testing.FailingAllocator.init(testing.allocator, .{});
+    var conn_fail = testing.FailingAllocator.init(testing.allocator, .{});
+    var writer = writer_mod.Writer.init(writer_fail.allocator(), .client);
+    defer writer.deinit();
+    var conn = Connection.init(conn_fail.allocator(), .client);
+    defer conn.deinit();
+    try writer.sendPreface(&.{});
+    const id = try writer.sendRequest("POST", "/", "https", "example.org", &.{}, false);
+    try conn.registerSendStream(id);
+
+    // Pre-size writer.out so frame 1 fits without reallocating, while frame 2 needs a growth that fails.
+    const out_before = writer.pending().len;
+    try writer.out.ensureTotalCapacityPrecise(writer_fail.allocator(), out_before + 9 + 16384);
+    writer_fail.fail_index = writer_fail.alloc_index;
+    writer_fail.resize_fail_index = writer_fail.resize_index;
+    conn_fail.fail_index = conn_fail.alloc_index;
+    conn_fail.resize_fail_index = conn_fail.resize_index;
+
+    try testing.expectError(error.OutOfMemory, conn.sendStreamData(&writer, id, &body, true));
+    // Frame 1 was rolled back and both windows restored because parking the tail also failed.
+    try testing.expectEqual(out_before, writer.pending().len);
+    try testing.expectEqual(@as(i32, 65535), conn.streams.getPtr(id).?.send_window);
+    try testing.expectEqual(@as(i32, 65535), conn.connSendWindow());
+    try testing.expectEqual(@as(?usize, 0), conn.streamPendingBytes(id));
 }
 
 test "request trailers register a stream without preceding body data" {
