@@ -153,91 +153,194 @@ const CODES = [257]Sym{
     .{ .code = 0x3fffffff, .bits = 30 }, // EOS (symbol 256)
 };
 
-/// Decode a Huffman-encoded string into `out`, returning the decoded slice.
-/// Bounded by out.len; over-long input is rejected before overrun. Validates the
-/// EOS-prefix padding rules (RFC 7541 5.2). A straightforward MSB-first bit walk
-/// over the canonical code tree - clear and allocation-free; the hot path is
-/// short header strings so the per-bit cost is negligible. When `out` is null
-/// only the decoded length is computed (and validated) - the sizing path - so a
-/// caller can allocate exactly before a second pass.
-fn run(src: []const u8, out: ?[]u8) HuffError!usize {
-    var n: usize = 0;
-    var acc: u32 = 0; // current partial code, MSB-aligned in the low bits
-    var nbits: u5 = 0;
+const flag_emit: u8 = 1 << 0;
+const flag_fail: u8 = 1 << 1;
+const flag_accepted: u8 = 1 << 2;
 
+const Transition = struct {
+    next: u8,
+    sym: u8,
+    flags: u8,
+    _pad: u8 = 0,
+};
+
+const TrieNode = struct {
+    child: [2]u16 = .{ 0, 0 },
+    leaf: [2]?u16 = .{ null, null },
+    accepted: bool = false,
+};
+
+/// Comptime-built 256-state x 16-nibble FSM for RFC 7541 Appendix B.
+/// A full binary prefix tree for 257 codes has exactly 256 internal nodes
+/// (states 0..255), and because the shortest code is 5 bits, a 4-bit nibble
+/// can emit at most one symbol.
+const fsm: [256][16]Transition = blk: {
+    @setEvalBranchQuota(2_000_000);
+    var nodes: [256]TrieNode = .{TrieNode{}} ** 256;
+    var num_nodes: usize = 1; // state 0 is root
+
+    for (CODES, 0..) |entry, sym| {
+        var cur: usize = 0;
+        var remaining: u5 = entry.bits;
+        while (remaining > 1) {
+            remaining -= 1;
+            const bit: u1 = @intCast((entry.code >> remaining) & 1);
+            if (nodes[cur].child[bit] == 0) {
+                if (num_nodes >= 256) @compileError("RFC 7541 Huffman trie exceeded 256 internal nodes");
+                nodes[cur].child[bit] = @intCast(num_nodes);
+                num_nodes += 1;
+            }
+            cur = nodes[cur].child[bit];
+        }
+        const last_bit: u1 = @intCast(entry.code & 1);
+        nodes[cur].leaf[last_bit] = @intCast(sym);
+    }
+    if (num_nodes != 256) @compileError("RFC 7541 Huffman trie must have exactly 256 internal nodes");
+
+    // Valid end-of-input states are the 0..7 all-1s EOS prefix nodes along the 1-spine.
+    var spine: usize = 0;
+    nodes[spine].accepted = true;
+    for (0..7) |_| {
+        spine = nodes[spine].child[1];
+        nodes[spine].accepted = true;
+    }
+
+    var table: [256][16]Transition = undefined;
+    for (0..256) |state| {
+        for (0..16) |nib| {
+            var cur: usize = state;
+            var emitted = false;
+            var sym_out: u8 = 0;
+            var failed = false;
+            var b: u3 = 4;
+            while (b > 0) {
+                b -= 1;
+                const bit: u1 = @intCast((nib >> @intCast(b)) & 1);
+                if (nodes[cur].leaf[bit]) |sym| {
+                    if (sym == 256) {
+                        failed = true;
+                        break;
+                    }
+                    if (emitted) @compileError("4-bit nibble emitted more than one symbol");
+                    emitted = true;
+                    sym_out = @intCast(sym);
+                    cur = 0;
+                } else {
+                    cur = nodes[cur].child[bit];
+                }
+            }
+            var flags: u8 = 0;
+            if (failed) {
+                flags |= flag_fail;
+            } else {
+                if (emitted) flags |= flag_emit;
+                if (nodes[cur].accepted) flags |= flag_accepted;
+            }
+            table[state][nib] = .{
+                .next = @intCast(cur),
+                .sym = sym_out,
+                .flags = flags,
+            };
+        }
+    }
+    break :blk table;
+};
+
+/// Upper bound on the decoded length of `src_len` Huffman-encoded bytes.
+/// The shortest RFC 7541 code is 5 bits, so decoded length is at most `floor(src_len * 8 / 5)`.
+pub fn maxDecodedLen(src_len: usize) usize {
+    return ((src_len / 5) *| 8) +| (((src_len % 5) * 8) / 5);
+}
+
+/// Decode a Huffman-encoded string into `out`, returning the decoded slice.
+/// Bounded by `out.len`; over-long input is rejected before overrun. Validates
+/// embedded EOS and the 0..7-bit all-ones padding rules (RFC 7541 5.2).
+pub fn decode(src: []const u8, out: []u8) HuffError![]u8 {
+    var state: u8 = 0;
+    var accepted = true;
+    var n: usize = 0;
+    for (src) |byte| {
+        const hi = fsm[state][byte >> 4];
+        if (hi.flags & flag_fail != 0) return error.InvalidPadding;
+        if (hi.flags & flag_emit != 0) {
+            if (n >= out.len) return error.TooLong;
+            out[n] = hi.sym;
+            n += 1;
+        }
+        const lo = fsm[hi.next][byte & 0x0f];
+        if (lo.flags & flag_fail != 0) return error.InvalidPadding;
+        if (lo.flags & flag_emit != 0) {
+            if (n >= out.len) return error.TooLong;
+            out[n] = lo.sym;
+            n += 1;
+        }
+        state = lo.next;
+        accepted = (lo.flags & flag_accepted) != 0;
+    }
+    if (!accepted) return error.InvalidPadding;
+    return out[0..n];
+}
+
+/// Length of the decoded form of `src` without writing it, for sizing. Shares
+/// the validation rules with decode.
+pub fn decodedLen(src: []const u8) HuffError!usize {
+    var state: u8 = 0;
+    var accepted = true;
+    var n: usize = 0;
+    for (src) |byte| {
+        const hi = fsm[state][byte >> 4];
+        if (hi.flags & flag_fail != 0) return error.InvalidPadding;
+        n += hi.flags & flag_emit;
+        const lo = fsm[hi.next][byte & 0x0f];
+        if (lo.flags & flag_fail != 0) return error.InvalidPadding;
+        n += lo.flags & flag_emit;
+        state = lo.next;
+        accepted = (lo.flags & flag_accepted) != 0;
+    }
+    if (!accepted) return error.InvalidPadding;
+    return n;
+}
+
+const testing = std.testing;
+
+/// Reference MSB-first bit-by-bit decoder used only by differential tests to
+/// verify the comptime nibble FSM agrees with RFC 7541 Appendix B on every case.
+fn decodeReference(src: []const u8, out: []u8) HuffError![]u8 {
+    var n: usize = 0;
+    var acc: u32 = 0;
+    var nbits: u5 = 0;
     for (src) |byte| {
         var i: u3 = 7;
         while (true) : (i -= 1) {
             const b: u1 = @intCast((byte >> i) & 1);
             acc = (acc << 1) | b;
             nbits += 1;
-            if (matchSymbol(acc, nbits)) |sym| {
-                if (sym == 256) return error.InvalidPadding; // embedded EOS
-                if (out) |o| {
-                    if (n >= o.len) return error.TooLong;
-                    o[n] = @intCast(sym);
+            var matched: ?u16 = null;
+            for (CODES, 0..) |c, sym| {
+                if (c.bits == nbits and c.code == acc) {
+                    matched = @intCast(sym);
+                    break;
                 }
+            }
+            if (matched) |sym| {
+                if (sym == 256) return error.InvalidPadding;
+                if (n >= out.len) return error.TooLong;
+                out[n] = @intCast(sym);
                 n += 1;
                 acc = 0;
                 nbits = 0;
             }
-            if (nbits > 30) return error.InvalidPadding; // no code is longer
+            if (nbits > 30) return error.InvalidPadding;
             if (i == 0) break;
         }
     }
-
-    // Trailing bits must be a prefix of the EOS code (all ones), at most 7 bits.
     if (nbits > 7) return error.InvalidPadding;
     if (nbits > 0) {
         const ones: u32 = (@as(u32, 1) << nbits) - 1;
         if (acc != ones) return error.InvalidPadding;
     }
-    return n;
-}
-
-/// Decode a Huffman-encoded string into `out`, returning the decoded slice.
-pub fn decode(src: []const u8, out: []u8) HuffError![]u8 {
-    const n = try run(src, out);
     return out[0..n];
 }
-
-/// Length of the decoded form of `src` without writing it, for sizing. Shares
-/// the validation rules with decode. Used where the decoded length must be known
-/// before allocation.
-pub fn decodedLen(src: []const u8) HuffError!usize {
-    return run(src, null);
-}
-
-/// A reverse lookup keyed by (bit-length, code) for the exact-match decode. Built
-/// at comptime as a sorted list per bit-length; here we use a simple linear scan
-/// over a length-bucketed structure since only codes of EXACTLY nbits can match.
-const ByLen = blk: {
-    @setEvalBranchQuota(100_000);
-    var buckets: [31][]const CodeId = undefined;
-    for (&buckets) |*b| b.* = &.{};
-    for (1..31) |len| {
-        var ids: []const CodeId = &.{};
-        for (CODES, 0..) |c, sym| {
-            if (c.bits == len) {
-                ids = ids ++ [_]CodeId{.{ .code = c.code, .sym = @intCast(sym) }};
-            }
-        }
-        buckets[len] = ids;
-    }
-    break :blk buckets;
-};
-
-const CodeId = struct { code: u32, sym: u16 };
-
-inline fn matchSymbol(acc: u32, nbits: u5) ?u16 {
-    if (nbits == 0 or nbits > 30) return null;
-    for (ByLen[nbits]) |ci| {
-        if (ci.code == acc) return ci.sym;
-    }
-    return null;
-}
-
-const testing = std.testing;
 
 test "code table matches python-hpack 4.1.0" {
     // REQUEST_CODES and REQUEST_CODES_LENGTH, serialized as big-endian u32 + u8.
@@ -330,4 +433,72 @@ test "fuzz: huffman decode never panics or overruns" {
         for (buf[0..len]) |*b| b.* = rand.int(u8);
         driveHuffman(buf[0..len]);
     }
+}
+
+test "nibble FSM agrees with bit-by-bit reference on all 1-byte, 2-byte, and single-symbol inputs" {
+    var fsm_buf: [16]u8 = undefined;
+    var ref_buf: [16]u8 = undefined;
+
+    // Empty input.
+    try testing.expectEqualSlices(u8, try decodeReference("", &ref_buf), try decode("", &fsm_buf));
+    try testing.expectEqual(@as(usize, 0), try decodedLen(""));
+
+    // All 256 1-byte inputs.
+    for (0..256) |b0| {
+        const src = [_]u8{@intCast(b0)};
+        const got = decode(&src, &fsm_buf);
+        const exp = decodeReference(&src, &ref_buf);
+        if (exp) |exp_slice| {
+            const got_slice = try got;
+            try testing.expectEqualSlices(u8, exp_slice, got_slice);
+            try testing.expectEqual(exp_slice.len, try decodedLen(&src));
+        } else |err| {
+            try testing.expectError(err, got);
+            try testing.expectError(err, decodedLen(&src));
+        }
+    }
+
+    // All 65,536 2-byte inputs.
+    for (0..256) |b0| {
+        for (0..256) |b1| {
+            const src = [_]u8{ @intCast(b0), @intCast(b1) };
+            const got = decode(&src, &fsm_buf);
+            const exp = decodeReference(&src, &ref_buf);
+            if (exp) |exp_slice| {
+                const got_slice = try got;
+                try testing.expectEqualSlices(u8, exp_slice, got_slice);
+                try testing.expectEqual(exp_slice.len, try decodedLen(&src));
+            } else |err| {
+                try testing.expectError(err, got);
+                try testing.expectError(err, decodedLen(&src));
+            }
+        }
+    }
+
+    // Every single symbol 0..255 encoded with valid 0..7-bit EOS padding.
+    for (0..256) |sym| {
+        const entry = CODES[sym];
+        const total_bits: usize = entry.bits;
+        const pad_bits: usize = (8 - (total_bits % 8)) % 8;
+        const nbytes: usize = (total_bits + pad_bits) / 8;
+        var enc: [4]u8 = .{ 0, 0, 0, 0 };
+        const shifted: u32 = if (pad_bits == 0)
+            entry.code
+        else
+            (entry.code << @intCast(pad_bits)) | ((@as(u32, 1) << @intCast(pad_bits)) - 1);
+        for (0..nbytes) |idx| {
+            enc[idx] = @intCast((shifted >> @intCast((nbytes - 1 - idx) * 8)) & 0xff);
+        }
+        const got = try decode(enc[0..nbytes], &fsm_buf);
+        try testing.expectEqualSlices(u8, &[_]u8{@intCast(sym)}, got);
+        try testing.expectEqual(@as(usize, 1), try decodedLen(enc[0..nbytes]));
+    }
+
+    // Embedded EOS (30 one-bits + 2 pad ones = 4x 0xFF) rejected.
+    try testing.expectError(error.InvalidPadding, decode(&[_]u8{ 0xFF, 0xFF, 0xFF, 0xFF }, &fsm_buf));
+
+    // maxDecodedLen never overflows usize.
+    try testing.expectEqual(@as(usize, 0), maxDecodedLen(0));
+    try testing.expectEqual(@as(usize, 8), maxDecodedLen(5));
+    try testing.expectEqual(std.math.maxInt(usize), maxDecodedLen(std.math.maxInt(usize)));
 }
