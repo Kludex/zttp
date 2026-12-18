@@ -115,6 +115,83 @@ const CollapsedResponse = struct {
 /// HTTP/3: DATA before HEADERS, a second HEADERS, or a write after the FIN.
 const SendState = enum { idle, headers_sent, fin_sent };
 
+/// Half-open `[first, end)` range of client-bidi stream sequence numbers (`id >> 2`)
+/// whose send half has already finished.
+const FinishedRange = struct {
+    first: u64,
+    end: u64,
+};
+
+/// Sorted, coalesced set of finished client-bidi stream sequence numbers.
+/// Bounds per-connection send-state memory to O(unfinished stream gaps) even
+/// when an older long-lived stream stays open while thousands of newer streams
+/// complete.
+const FinishedSendStreams = struct {
+    ranges: std.ArrayListUnmanaged(FinishedRange) = .empty,
+
+    const empty: FinishedSendStreams = .{};
+
+    fn deinit(self: *FinishedSendStreams, gpa: std.mem.Allocator) void {
+        self.ranges.deinit(gpa);
+    }
+
+    fn ensureUnusedCapacity(self: *FinishedSendStreams, gpa: std.mem.Allocator, additional: usize) error{OutOfMemory}!void {
+        try self.ranges.ensureUnusedCapacity(gpa, additional);
+    }
+
+    fn contains(self: *const FinishedSendStreams, id: u64) bool {
+        const seq = id >> 2;
+        var lo: usize = 0;
+        var hi: usize = self.ranges.items.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            const r = self.ranges.items[mid];
+            if (seq < r.first) {
+                hi = mid;
+            } else if (seq >= r.end) {
+                lo = mid + 1;
+            } else {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    fn record(self: *FinishedSendStreams, gpa: std.mem.Allocator, id: u64) error{OutOfMemory}!void {
+        const seq = id >> 2;
+        var lo: usize = 0;
+        var hi: usize = self.ranges.items.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            const r = self.ranges.items[mid];
+            if (seq < r.first) {
+                hi = mid;
+            } else if (seq >= r.end) {
+                lo = mid + 1;
+            } else {
+                return; // already recorded
+            }
+        }
+        const index = lo;
+        const joins_prev = index > 0 and self.ranges.items[index - 1].end == seq;
+        const joins_next = index < self.ranges.items.len and self.ranges.items[index].first == seq + 1;
+        if (joins_prev) {
+            self.ranges.items[index - 1].end = seq + 1;
+            if (joins_next) {
+                self.ranges.items[index - 1].end = self.ranges.items[index].end;
+                _ = self.ranges.orderedRemove(index);
+                if (self.ranges.capacity > 64 and self.ranges.items.len * 4 <= self.ranges.capacity) {
+                    self.ranges.shrinkAndFree(gpa, self.ranges.items.len);
+                }
+            }
+        } else if (joins_next) {
+            self.ranges.items[index].first = seq;
+        } else {
+            try self.ranges.insert(gpa, index, .{ .first = seq, .end = seq + 1 });
+        }
+    }
+};
+
 /// Per inbound unidirectional stream. `utype` is null until the leading type-prefix
 /// varint has fully arrived (it may straddle datagrams). `settings_seen` tracks the
 /// control stream's "SETTINGS first, exactly once" rule (RFC 9114 6.2.1).
@@ -136,7 +213,12 @@ pub const Connection = struct {
     qc: *quic_conn.Connection,
     limits: Limits,
     streams: std.AutoHashMapUnmanaged(u64, RequestStream) = .empty,
+    /// Active (not yet finished) send states for client-bidi streams. Once a
+    /// stream reaches `.fin_sent` it is removed from `send_state` and folded into
+    /// `send_fin_ranges`, keeping memory O(unfinished stream gaps) even when an
+    /// older stream stays open while thousands of newer streams complete.
     send_state: std.AutoHashMapUnmanaged(u64, SendState) = .empty,
+    send_fin_ranges: FinishedSendStreams = .empty,
     send_content_length: std.AutoHashMapUnmanaged(u64, u64) = .empty,
     send_body_sent: std.AutoHashMapUnmanaged(u64, u64) = .empty,
     /// Request streams whose response must not carry DATA or trailers: inbound HEAD
@@ -205,6 +287,7 @@ pub const Connection = struct {
         while (stream_it.next()) |rs| rs.deinit(self.gpa);
         self.streams.deinit(self.gpa);
         self.send_state.deinit(self.gpa);
+        self.send_fin_ranges.deinit(self.gpa);
         self.send_content_length.deinit(self.gpa);
         self.send_body_sent.deinit(self.gpa);
         self.send_bodyless.deinit(self.gpa);
@@ -240,9 +323,15 @@ pub const Connection = struct {
     /// malformed request and a request covered by our GOAWAY.
     fn rejectStream(self: *Connection, id: u64, code: h3_error.ErrorCode) Error!void {
         if (self.streams.getPtr(id)) |rs| try self.cancelQpackSectionIfPending(id, rs);
+        if (quic_stream.StreamType.of(id) == .client_bidi) {
+            self.send_fin_ranges.ensureUnusedCapacity(self.gpa, 1) catch return error.OutOfMemory;
+        }
         _ = self.send_bodyless.remove(id);
         self.qc.resetStream(id, @intFromEnum(code)) catch return error.H3Error;
         self.qc.stopSending(id, @intFromEnum(code)) catch return error.H3Error;
+        if (quic_stream.StreamType.of(id) == .client_bidi) {
+            self.setSendState(id, .fin_sent) catch unreachable; // capacity reserved above
+        }
         if (self.streams.getPtr(id)) |rs| self.releaseStreamCredit(id, rs);
         const pending = self.qc.streamData(id).len;
         if (pending > 0) self.qc.consumeStream(id, pending);
@@ -1550,7 +1639,7 @@ pub const Connection = struct {
             if (content_length) |cl| if (cl != 0) return error.H3Error;
         }
 
-        if ((self.send_state.get(id) orelse .idle) != .idle) return error.H3Error;
+        if (self.peekSendState(id) != .idle) return error.H3Error;
         if (self.qc.closed or self.qc.receive_failure != null) return error.H3Error;
         if (!self.qc.canOpenStream(id)) {
             self.qc.noteBidiStreamBlocked();
@@ -1559,6 +1648,7 @@ pub const Connection = struct {
         try self.initiateControl();
         // Reserved before encoding, so recording the state after queuing HEADERS cannot fail.
         self.send_state.ensureUnusedCapacity(self.gpa, 1) catch return error.OutOfMemory;
+        if (end_stream) self.send_fin_ranges.ensureUnusedCapacity(self.gpa, 1) catch return error.OutOfMemory;
         const qpack_cp = try self.encodeFieldSection(&section, id, all.items);
         errdefer self.qpack_enc_state.forgetSection(qpack_cp);
 
@@ -1598,8 +1688,9 @@ pub const Connection = struct {
     pub fn endStream(self: *Connection, id: u64) Error!void {
         if (self.peekSendState(id) != .headers_sent) return error.H3Error;
         try self.checkSendContentComplete(id);
+        self.send_fin_ranges.ensureUnusedCapacity(self.gpa, 1) catch return error.OutOfMemory;
         try self.streamSend(id, &.{}, true);
-        try self.setSendState(id, .fin_sent);
+        self.setSendState(id, .fin_sent) catch unreachable; // capacity reserved above
     }
 
     /// Finish a request/response with a trailer field section. In HTTP/3 the FIN is
@@ -1614,6 +1705,7 @@ pub const Connection = struct {
         const section_size = fieldSectionSize(trailers) catch return error.H3Error;
         if (section_size > settings.max_field_section_size) return error.H3Error;
 
+        self.send_fin_ranges.ensureUnusedCapacity(self.gpa, 1) catch return error.OutOfMemory;
         var section: std.ArrayList(u8) = .empty;
         defer section.deinit(self.gpa);
         const qpack_cp = try self.encodeFieldSection(&section, id, trailers);
@@ -1623,7 +1715,7 @@ pub const Connection = struct {
         defer frame.deinit(self.gpa);
         h3_frame.append(&frame, self.gpa, .headers, section.items) catch return error.OutOfMemory;
         try self.streamSend(id, frame.items, true);
-        try self.setSendState(id, .fin_sent);
+        self.setSendState(id, .fin_sent) catch unreachable; // capacity reserved above
     }
 
     /// Abruptly cancel a request stream with `error_code` (RFC 9114 4.4): RESET_STREAM
@@ -1637,26 +1729,35 @@ pub const Connection = struct {
         // reset would recreate a reclaimed QUIC send stream and emit a RESET_STREAM
         // with a stale final size. No-op once the send half is done.
         if (self.peekSendState(id) == .fin_sent) return;
-        self.qc.resetStream(id, error_code) catch return error.H3Error;
-        self.qc.stopSending(id, error_code) catch return error.H3Error;
+        self.send_fin_ranges.ensureUnusedCapacity(self.gpa, 1) catch return error.OutOfMemory;
         if (self.streams.getPtr(id)) |rs| {
             try self.cancelQpackSectionIfPending(id, rs);
+        }
+        self.qc.resetStream(id, error_code) catch return error.H3Error;
+        self.qc.stopSending(id, error_code) catch return error.H3Error;
+        self.setSendState(id, .fin_sent) catch unreachable; // capacity reserved above
+        if (self.streams.getPtr(id)) |rs| {
             self.releaseStreamCredit(id, rs);
             rs.state = .rejected;
         }
-        try self.setSendState(id, .fin_sent);
     }
 
     fn peekSendState(self: *const Connection, id: u64) SendState {
+        if (quic_stream.StreamType.of(id) == .client_bidi and self.send_fin_ranges.contains(id)) return .fin_sent;
         return self.send_state.get(id) orelse .idle;
     }
 
     fn setSendState(self: *Connection, id: u64, s: SendState) Error!void {
-        self.send_state.put(self.gpa, id, s) catch return error.OutOfMemory;
         if (s == .fin_sent) {
             _ = self.send_bodyless.remove(id);
             self.clearSendBodyAccounting(id);
+            if (quic_stream.StreamType.of(id) == .client_bidi) {
+                try self.send_fin_ranges.record(self.gpa, id);
+                _ = self.send_state.remove(id);
+                return;
+            }
         }
+        self.send_state.put(self.gpa, id, s) catch return error.OutOfMemory;
     }
 
     fn installSendContentLength(self: *Connection, id: u64, content_length: ?u64) Error!void {
@@ -5446,4 +5547,67 @@ test "client sendRequest returns StreamLimitError and canOpenStream tracks bidi 
     _ = try h3.sendRequest("GET", "/a", "https", "example.test", &.{}, true);
     try testing.expect(!h3.canOpenStream());
     try testing.expectError(error.StreamLimitError, h3.sendRequest("GET", "/b", "https", "example.test", &.{}, true));
+}
+
+test "finished client-bidi streams coalesce into ranges even while older streams stay open" {
+    const gpa = testing.allocator;
+    const dcid = [_]u8{ 0xc1, 0xc2, 0xc3, 0xc4 };
+    var qc = try quic_conn.Connection.init(gpa, .server, &dcid);
+    defer qc.deinit();
+    quic_conn.test_support.installAppKeys(&qc);
+    var h3 = Connection.init(gpa, &qc);
+    defer h3.deinit();
+
+    // Stream 0 stays open (long-lived streaming response) while streams 4..400 complete.
+    try h3.sendResponse(0, 200, &.{});
+    for (1..101) |seq| {
+        const id: u64 = seq * 4;
+        try h3.sendResponse(id, 200, &.{});
+        if (seq % 3 == 0) {
+            try h3.sendTrailers(id, &[_]Header{.{ .name = "x-done", .value = "1" }});
+        } else {
+            try h3.endStream(id);
+        }
+    }
+    try testing.expectEqual(@as(u32, 1), h3.send_state.count());
+    try testing.expectEqual(@as(usize, 1), h3.send_fin_ranges.ranges.items.len);
+    try testing.expectEqual(FinishedRange{ .first = 1, .end = 101 }, h3.send_fin_ranges.ranges.items[0]);
+
+    // Stream 404 is rejected internally via rejectStream; it coalesces too.
+    try h3.rejectStream(404, .message_error);
+    try testing.expectEqual(@as(usize, 1), h3.send_fin_ranges.ranges.items.len);
+    try testing.expectEqual(FinishedRange{ .first = 1, .end = 102 }, h3.send_fin_ranges.ranges.items[0]);
+    try testing.expectError(error.H3Error, h3.sendResponse(404, 200, &.{}));
+
+    // Stream 0 finally finishes -> merges into one contiguous range [0, 102).
+    try h3.endStream(0);
+    try testing.expectEqual(@as(u32, 0), h3.send_state.count());
+    try testing.expectEqual(@as(usize, 1), h3.send_fin_ranges.ranges.items.len);
+    try testing.expectEqual(FinishedRange{ .first = 0, .end = 102 }, h3.send_fin_ranges.ranges.items[0]);
+
+    // Finished streams still reject late sends/responses and ignore repeated resets.
+    try testing.expectError(error.H3Error, h3.sendResponse(0, 200, &.{}));
+    try testing.expectError(error.H3Error, h3.sendData(4, "late"));
+    try testing.expectError(error.H3Error, h3.endStream(12));
+    try h3.resetStream(0, 0);
+    try testing.expectEqual(@as(u32, 0), h3.send_state.count());
+}
+
+test "client sendRequest with end_stream=true folds directly into send_fin_ranges" {
+    const gpa = testing.allocator;
+    const dcid = [_]u8{ 0xc5, 0xc6, 0xc7, 0xc8 };
+    var qc = try quic_conn.Connection.init(gpa, .client, &dcid);
+    defer qc.deinit();
+    quic_conn.test_support.installAppKeys(&qc);
+    qc.local_bidi_streams = @import("../quic/flow.zig").StreamLimit.init(64);
+    var h3 = Connection.init(gpa, &qc);
+    defer h3.deinit();
+
+    for (0..32) |_| {
+        _ = try h3.sendRequest("GET", "/", "https", "example.test", &.{}, true);
+    }
+    try testing.expectEqual(@as(u32, 0), h3.send_state.count());
+    try testing.expectEqual(@as(usize, 1), h3.send_fin_ranges.ranges.items.len);
+    try testing.expectEqual(FinishedRange{ .first = 0, .end = 32 }, h3.send_fin_ranges.ranges.items[0]);
+    try testing.expectError(error.H3Error, h3.sendData(0, "late"));
 }
