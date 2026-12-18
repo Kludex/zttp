@@ -209,11 +209,21 @@ pub const Decoder = struct {
         const len = try p.integer(7);
         const raw = try p.take(len);
         if (!huff) return self.stage(raw);
-        const out_len = huffman.decodedLen(raw) catch return error.CompressionError;
+        const cap = @min(huffman.maxDecodedLen(raw.len), self.max_header_list_size);
+        self.out_store.ensureUnusedCapacity(self.gpa, cap) catch return error.OutOfMemory;
         const off = self.out_store.items.len;
-        self.out_store.resize(self.gpa, off + out_len) catch return error.OutOfMemory;
-        _ = huffman.decode(raw, self.out_store.items[off..]) catch return error.CompressionError;
-        return .{ .off = off, .len = out_len };
+        const buf = self.out_store.unusedCapacitySlice()[0..cap];
+        const decoded = huffman.decode(raw, buf) catch |err| switch (err) {
+            error.TooLong => {
+                // Preserve RFC 7541 §5.2 error precedence: an oversized string with
+                // invalid trailing padding or embedded EOS is still a CompressionError.
+                _ = huffman.decodedLen(raw) catch return error.CompressionError;
+                return error.MessageTooLong;
+            },
+            error.InvalidPadding => return error.CompressionError,
+        };
+        self.out_store.items.len += decoded.len;
+        return .{ .off = off, .len = decoded.len };
     }
 
     /// Insert a new dynamic-table entry (RFC 7541 4.4). `name` and `value` point
@@ -491,6 +501,34 @@ test "max_header_list_size aborts mid-decode" {
     defer d.deinit();
     const block = [_]u8{ 0x82, 0x82 }; // :method GET twice -> 2 * (7+3+32) ... first ok, second over
     try testing.expectError(error.MessageTooLong, d.decodeBlock(&block));
+}
+
+test "oversized Huffman string preserves CompressionError vs MessageTooLong precedence" {
+    // '0' has 5-bit code 00000, so 11 bytes (88 bits) = 17 '0's (85 bits) + 3 pad bits:
+    // trailing 0x07 pads with 111 (valid), whereas trailing 0x00 pads with 000 (invalid).
+    const valid_huff = [_]u8{0x00} ** 10 ++ [_]u8{0x07};
+    const bad_pad_huff = [_]u8{0x00} ** 11;
+
+    // Literal without indexing, static name index 1 (:authority, len 10), Huffman value.
+    const valid_block = [_]u8{ 0x01, 0x80 | valid_huff.len } ++ valid_huff;
+    const bad_block = [_]u8{ 0x01, 0x80 | bad_pad_huff.len } ++ bad_pad_huff;
+
+    // Limit below decoded length (17): valid -> MessageTooLong, invalid padding -> CompressionError.
+    var small = Decoder.init(testing.allocator, 4096, 12);
+    defer small.deinit();
+    try testing.expectError(error.MessageTooLong, small.decodeBlock(&valid_block));
+    try testing.expectError(error.CompressionError, small.decodeBlock(&bad_block));
+
+    // Exact-at-limit (10 + 17 + 32 = 59): valid succeeds, 58 fails with MessageTooLong.
+    var exact = Decoder.init(testing.allocator, 4096, 59);
+    defer exact.deinit();
+    const hs = try exact.decodeBlock(&valid_block);
+    try testing.expectEqual(@as(usize, 1), hs.len);
+    try testing.expectEqualStrings("00000000000000000", hs[0].value);
+
+    var one_short = Decoder.init(testing.allocator, 4096, 58);
+    defer one_short.deinit();
+    try testing.expectError(error.MessageTooLong, one_short.decodeBlock(&valid_block));
 }
 
 test "integer continuation overflow is rejected" {

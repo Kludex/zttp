@@ -332,10 +332,11 @@ pub const Decoder = struct {
         // peer could force an allocation past the advertised limit (up to the QUIC
         // flow-control window) before the per-field section-size check catches it.
         if (huff) {
-            const need = huffman.decodedLen(raw) catch return error.DecompressionFailed;
-            if (need > self.max_field_section_size) return error.DecompressionFailed;
-            self.store.appendNTimes(self.gpa, 0, need) catch return error.OutOfMemory;
-            _ = huffman.decode(raw, self.store.items[start..]) catch return error.DecompressionFailed;
+            const cap = @min(huffman.maxDecodedLen(raw.len), self.max_field_section_size);
+            self.store.ensureUnusedCapacity(self.gpa, cap) catch return error.OutOfMemory;
+            const buf = self.store.unusedCapacitySlice()[0..cap];
+            const decoded = huffman.decode(raw, buf) catch return error.DecompressionFailed;
+            self.store.items.len += decoded.len;
         } else {
             if (raw.len > self.max_field_section_size) return error.DecompressionFailed;
             self.store.appendSlice(self.gpa, raw) catch return error.OutOfMemory;
@@ -349,6 +350,11 @@ pub const Decoder = struct {
         const len = try p.integer(prefix);
         const raw = try p.take(len);
         if (huff) {
+            var stack_buf: [1024]u8 = undefined;
+            if (huffman.maxDecodedLen(raw.len) <= stack_buf.len) {
+                const decoded = huffman.decode(raw, &stack_buf) catch return error.DecompressionFailed;
+                return self.gpa.dupe(u8, decoded) catch return error.OutOfMemory;
+            }
             const need = huffman.decodedLen(raw) catch return error.DecompressionFailed;
             const out = self.gpa.alloc(u8, need) catch return error.OutOfMemory;
             errdefer self.gpa.free(out);
@@ -623,4 +629,40 @@ test "an integer whose continuation overflows is rejected, not crashed" {
     // ReleaseSafe; it must surface as a clean DecompressionFailed instead.
     const block = [_]u8{ 0x00, 0x00, 0xFF } ++ [_]u8{0xFF} ** 10;
     try testing.expectError(error.DecompressionFailed, dec.decode(&block));
+}
+
+test "encoder stream Huffman insert handles stack-buffer boundary at 640 and 641 encoded bytes" {
+    const gpa = testing.allocator;
+    // '0' has 5-bit code 00000, so 640 zero bytes decode to 1024 '0's (exact stack_buf fit),
+    // and 641 bytes (640 zeros + 0x07 = one more '0' + 3 pad ones) decode to 1025 '0's (heap path).
+    for ([_]struct { enc_len: usize, dec_len: usize, tail: u8 }{
+        .{ .enc_len = 640, .dec_len = 1024, .tail = 0x00 },
+        .{ .enc_len = 641, .dec_len = 1025, .tail = 0x07 },
+    }) |case| {
+        var dec = Decoder.init(gpa, 1 << 20);
+        defer dec.deinit();
+        dec.setMaxDynamicCapacity(4096);
+        var stream: std.ArrayListUnmanaged(u8) = .empty;
+        defer stream.deinit(gpa);
+        // Set Dynamic Table Capacity = 4096 (001_11111, continuation for 4096 - 31 = 4065).
+        try stream.appendSlice(gpa, &.{ 0x3f, 0xe1, 0x1f });
+        // Insert With Name Reference (static index 1 = :path): 11_000001.
+        try stream.append(gpa, 0xc1);
+        // Huffman value length (7-bit prefix): 0x80 | 0x7f, then base-128 for enc_len - 127.
+        try stream.append(gpa, 0xff);
+        var rem = case.enc_len - 127;
+        while (rem >= 128) {
+            try stream.append(gpa, @intCast((rem & 0x7f) | 0x80));
+            rem >>= 7;
+        }
+        try stream.append(gpa, @intCast(rem));
+        try stream.appendNTimes(gpa, 0x00, case.enc_len - 1);
+        try stream.append(gpa, case.tail);
+
+        const progress = try dec.processEncoder(stream.items);
+        try testing.expectEqual(stream.items.len, progress.consumed);
+        try testing.expectEqual(@as(u64, 1), dec.insert_count);
+        try testing.expectEqual(case.dec_len, dec.dynamic.items[0].value.len);
+        for (dec.dynamic.items[0].value) |ch| try testing.expectEqual(@as(u8, '0'), ch);
+    }
 }
