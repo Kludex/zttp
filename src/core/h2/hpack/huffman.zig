@@ -475,7 +475,7 @@ test "nibble FSM agrees with bit-by-bit reference on all 1-byte, 2-byte, and sin
         }
     }
 
-    // Every single symbol 0..255 encoded with valid 1-bit EOS padding.
+    // Every single symbol 0..255 encoded with valid 0..7-bit EOS padding.
     for (0..256) |sym| {
         const entry = CODES[sym];
         const total_bits: usize = entry.bits;

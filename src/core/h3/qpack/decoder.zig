@@ -333,7 +333,10 @@ pub const Decoder = struct {
         // flow-control window) before the per-field section-size check catches it.
         if (huff) {
             const cap = @min(huffman.maxDecodedLen(raw.len), self.max_field_section_size);
-            self.store.ensureUnusedCapacity(self.gpa, cap) catch return error.OutOfMemory;
+            self.store.ensureUnusedCapacity(self.gpa, cap) catch {
+                _ = huffman.decodedLen(raw) catch return error.DecompressionFailed;
+                return error.OutOfMemory;
+            };
             const buf = self.store.unusedCapacitySlice()[0..cap];
             const decoded = huffman.decode(raw, buf) catch return error.DecompressionFailed;
             self.store.items.len += decoded.len;
@@ -665,4 +668,25 @@ test "encoder stream Huffman insert handles stack-buffer boundary at 640 and 641
         try testing.expectEqual(case.dec_len, dec.dynamic.items[0].value.len);
         for (dec.dynamic.items[0].value) |ch| try testing.expectEqual(@as(u8, '0'), ch);
     }
+}
+
+test "field section decodes Huffman literal value and rejects decoded length over max_field_section_size" {
+    const gpa = testing.allocator;
+    // RFC 7541 C.4.1 Huffman encoding of "www.example.com" (12 encoded bytes -> 15 decoded bytes).
+    const huff_authority = [_]u8{ 0xf1, 0xe3, 0xc2, 0xe5, 0xf2, 0x3a, 0x6b, 0xa0, 0xab, 0x90, 0xf4, 0xff };
+    // RIC=0, Base=0, Literal Field Line With Name Reference (static index 0 = :authority):
+    // 01_0_1_0000 = 0x50, then Huffman value (0x80 | 12) + huff_authority.
+    const block = [_]u8{ 0x00, 0x00, 0x50, 0x80 | huff_authority.len } ++ huff_authority;
+
+    var ok_dec = Decoder.init(gpa, 64);
+    defer ok_dec.deinit();
+    const hs = try ok_dec.decode(&block);
+    try testing.expectEqual(@as(usize, 1), hs.len);
+    try testing.expectEqualStrings(":authority", hs[0].name);
+    try testing.expectEqualStrings("www.example.com", hs[0].value);
+
+    // Budget smaller than decoded length (15) is rejected with DecompressionFailed.
+    var tiny_dec = Decoder.init(gpa, 14);
+    defer tiny_dec.deinit();
+    try testing.expectError(error.DecompressionFailed, tiny_dec.decode(&block));
 }

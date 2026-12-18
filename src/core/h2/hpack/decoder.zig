@@ -190,7 +190,13 @@ pub const Decoder = struct {
         const n = if (name_index != 0) blk: {
             const h = try self.resolveIndex(name_index);
             break :blk try self.stage(h.name);
-        } else try self.stageString(p);
+        } else self.stageString(p) catch |err| {
+            // Preserve RFC 7541 §5.2 precedence: if an oversized valid name triggers
+            // MessageTooLong, still validate the paired value so a malformed/truncated
+            // value in the same field surfaces CompressionError.
+            if (err == error.MessageTooLong) try validateString(p);
+            return err;
+        };
         const v = try self.stageString(p);
         try self.account(list_size, n.len, v.len);
         try self.out.append(self.gpa, .{ .name_off = n.off, .name_len = n.len, .value_off = v.off, .value_len = v.len });
@@ -199,6 +205,14 @@ pub const Decoder = struct {
             const value = self.out_store.items[v.off .. v.off + v.len];
             try self.addDynamic(name, value);
         }
+    }
+
+    fn validateString(p: *Parser) HpackError!void {
+        if (p.eof()) return error.CompressionError;
+        const huff = p.peek() & 0x80 != 0;
+        const len = try p.integer(7);
+        const raw = try p.take(len);
+        if (huff) _ = huffman.decodedLen(raw) catch return error.CompressionError;
     }
 
     /// Decode a length-prefixed string literal directly into out_store, returning
@@ -210,7 +224,11 @@ pub const Decoder = struct {
         const raw = try p.take(len);
         if (!huff) return self.stage(raw);
         const cap = @min(huffman.maxDecodedLen(raw.len), self.max_header_list_size);
-        self.out_store.ensureUnusedCapacity(self.gpa, cap) catch return error.OutOfMemory;
+        self.out_store.ensureUnusedCapacity(self.gpa, cap) catch {
+            // Preserve CompressionError over OutOfMemory when the input is malformed.
+            _ = huffman.decodedLen(raw) catch return error.CompressionError;
+            return error.OutOfMemory;
+        };
         const off = self.out_store.items.len;
         const buf = self.out_store.unusedCapacitySlice()[0..cap];
         const decoded = huffman.decode(raw, buf) catch |err| switch (err) {
@@ -529,6 +547,10 @@ test "oversized Huffman string preserves CompressionError vs MessageTooLong prec
     var one_short = Decoder.init(testing.allocator, 4096, 58);
     defer one_short.deinit();
     try testing.expectError(error.MessageTooLong, one_short.decodeBlock(&valid_block));
+
+    // Oversized valid Huffman name paired with a malformed Huffman value -> CompressionError.
+    const bad_val_after_big_name = [_]u8{ 0x00, 0x80 | valid_huff.len } ++ valid_huff ++ [_]u8{ 0x80 | 1, 0b00111_000 };
+    try testing.expectError(error.CompressionError, small.decodeBlock(&bad_val_after_big_name));
 }
 
 test "integer continuation overflow is rejected" {
