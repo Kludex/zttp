@@ -180,6 +180,9 @@ const FinishedSendStreams = struct {
             if (joins_next) {
                 self.ranges.items[index - 1].end = self.ranges.items[index].end;
                 _ = self.ranges.orderedRemove(index);
+                if (self.ranges.capacity > 64 and self.ranges.items.len * 4 <= self.ranges.capacity) {
+                    self.ranges.shrinkAndFree(gpa, self.ranges.items.len);
+                }
             }
         } else if (joins_next) {
             self.ranges.items[index].first = seq;
@@ -1727,11 +1730,13 @@ pub const Connection = struct {
         // with a stale final size. No-op once the send half is done.
         if (self.peekSendState(id) == .fin_sent) return;
         self.send_fin_ranges.ensureUnusedCapacity(self.gpa, 1) catch return error.OutOfMemory;
+        if (self.streams.getPtr(id)) |rs| {
+            try self.cancelQpackSectionIfPending(id, rs);
+        }
         self.qc.resetStream(id, error_code) catch return error.H3Error;
         self.qc.stopSending(id, error_code) catch return error.H3Error;
         self.setSendState(id, .fin_sent) catch unreachable; // capacity reserved above
         if (self.streams.getPtr(id)) |rs| {
-            try self.cancelQpackSectionIfPending(id, rs);
             self.releaseStreamCredit(id, rs);
             rs.state = .rejected;
         }
