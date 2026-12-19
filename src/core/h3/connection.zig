@@ -848,10 +848,10 @@ pub const Connection = struct {
         defer out.deinit(self.gpa);
         if (!self.qpack_decoder_sent) {
             out.append(self.gpa, @intFromEnum(h3_stream.UniStreamType.qpack_decoder)) catch return error.OutOfMemory;
-            self.qpack_decoder_sent = true;
         }
         out.appendSlice(self.gpa, payload) catch return error.OutOfMemory;
         try self.streamSend(self.qpackDecoderStreamId(), out.items, false);
+        self.qpack_decoder_sent = true;
     }
 
     fn sendQpackEncoderInstruction(self: *Connection, payload: []const u8) Error!void {
@@ -5610,4 +5610,50 @@ test "client sendRequest with end_stream=true folds directly into send_fin_range
     try testing.expectEqual(@as(usize, 1), h3.send_fin_ranges.ranges.items.len);
     try testing.expectEqual(FinishedRange{ .first = 0, .end = 32 }, h3.send_fin_ranges.ranges.items[0]);
     try testing.expectError(error.H3Error, h3.sendData(0, "late"));
+}
+
+test "sendQpackDecoderInstruction leaves qpack_decoder_sent false on OOM so retry emits stream type" {
+    const dcid = [_]u8{ 0xc9, 0xca, 0xcb, 0xcc };
+    const payload = [_]u8{0x80} ** 32;
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(gpa: std.mem.Allocator) !void {
+            var qc = try quic_conn.Connection.init(gpa, .server, &dcid);
+            defer qc.deinit();
+            quic_conn.test_support.installAppKeys(&qc);
+            var h3 = Connection.init(gpa, &qc);
+            defer h3.deinit();
+            try h3.initiateControl();
+
+            h3.sendQpackDecoderInstruction(&payload) catch |err| {
+                try testing.expect(!h3.qpack_decoder_sent);
+                return err;
+            };
+            try testing.expect(h3.qpack_decoder_sent);
+            const s = qc.send_streams.get(h3.qpackDecoderStreamId()).?;
+            try testing.expectEqual(@as(u8, @intFromEnum(h3_stream.UniStreamType.qpack_decoder)), s.buf.items[0]);
+            try testing.expectEqualSlices(u8, &payload, s.buf.items[1..]);
+        }
+    }.run, .{});
+
+    // Also verify a same-connection retry after OOM emits the leading 0x03 stream-type byte.
+    var failing = testing.FailingAllocator.init(testing.allocator, .{});
+    var qc = try quic_conn.Connection.init(failing.allocator(), .server, &dcid);
+    defer qc.deinit();
+    quic_conn.test_support.installAppKeys(&qc);
+    var h3 = Connection.init(failing.allocator(), &qc);
+    defer h3.deinit();
+    try h3.initiateControl();
+
+    failing.fail_index = failing.alloc_index + 1;
+    failing.resize_fail_index = failing.resize_index;
+    try testing.expectError(error.OutOfMemory, h3.sendQpackDecoderInstruction(&payload));
+    try testing.expect(!h3.qpack_decoder_sent);
+
+    failing.fail_index = std.math.maxInt(usize);
+    failing.resize_fail_index = std.math.maxInt(usize);
+    try h3.sendQpackDecoderInstruction(&payload);
+    try testing.expect(h3.qpack_decoder_sent);
+    const s = qc.send_streams.get(h3.qpackDecoderStreamId()).?;
+    try testing.expectEqual(@as(u8, @intFromEnum(h3_stream.UniStreamType.qpack_decoder)), s.buf.items[0]);
+    try testing.expectEqualSlices(u8, &payload, s.buf.items[1..]);
 }
