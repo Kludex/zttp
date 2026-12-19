@@ -172,28 +172,24 @@ pub fn reasonPhrase(status: u16) []const u8 {
     };
 }
 
-fn validateHeaders(hdrs: []const Header) WriteError!void {
+const HeaderSummary = struct {
+    wire_len: usize,
+    framing: BodyFraming,
+    has_te: bool,
+    has_cl: bool,
+};
+
+/// Single-pass validation, framing detection, and exact wire-size computation
+/// for an HTTP/1.1 header list. Refuses ambiguous framing (TE + CL, multiple
+/// TE, unsupported TE codings, duplicate or non-decimal Content-Length) so a
+/// downstream parser can never disagree about message boundaries.
+fn inspectHeaders(hdrs: []const Header) WriteError!HeaderSummary {
+    var wire_len: usize = 2; // terminating "\r\n"
+    var has_te = false;
+    var content_length: ?u64 = null;
     for (hdrs) |h| {
         try validName(h.name);
         try validValue(h.value);
-    }
-    try validateFraming(hdrs);
-}
-
-fn hasHeader(hdrs: []const Header, name: []const u8) bool {
-    for (hdrs) |h| if (eqIgnoreCase(h.name, name)) return true;
-    return false;
-}
-
-/// Refuse to serialize ambiguous framing - the send-side mirror of the reader's
-/// smuggling guards. A message carrying both Transfer-Encoding and
-/// Content-Length, multiple Transfer-Encoding fields, unsupported TE codings, or
-/// duplicate Content-Lengths would let a downstream parser disagree
-/// about message boundaries (response splitting).
-fn validateFraming(hdrs: []const Header) WriteError!void {
-    var has_te = false;
-    var content_length: ?[]const u8 = null;
-    for (hdrs) |h| {
         if (eqIgnoreCase(h.name, "transfer-encoding")) {
             if (has_te) return error.InvalidField;
             has_te = true;
@@ -202,12 +198,46 @@ fn validateFraming(hdrs: []const Header) WriteError!void {
             if (!eqIgnoreCase(trimOws(h.value), "chunked")) return error.InvalidField;
         } else if (eqIgnoreCase(h.name, "content-length")) {
             const v = trimOws(h.value);
-            if (ascii.parseDecimal(u64, v) == null) return error.InvalidField; // non-empty digits, no overflow
+            const parsed = ascii.parseDecimal(u64, v) orelse return error.InvalidField; // non-empty digits, no overflow
             if (content_length != null) return error.InvalidField;
-            content_length = v;
+            content_length = parsed;
         }
+        const pair_len = std.math.add(usize, h.name.len, h.value.len) catch return error.OutOfMemory;
+        const line_len = std.math.add(usize, pair_len, 4) catch return error.OutOfMemory; // ": " + "\r\n"
+        wire_len = std.math.add(usize, wire_len, line_len) catch return error.OutOfMemory;
     }
     if (has_te and content_length != null) return error.InvalidField; // TE + CL
+    const framing_: BodyFraming = if (has_te)
+        .{ .state = .body_chunked }
+    else if (content_length) |n|
+        if (n == 0) .{ .state = .body_none } else .{ .state = .body_length, .length = n }
+    else
+        .{ .state = .body_none };
+    return .{
+        .wire_len = wire_len,
+        .framing = framing_,
+        .has_te = has_te,
+        .has_cl = content_length != null,
+    };
+}
+
+fn writeHeadersTo(dst: []u8, start_pos: usize, hdrs: []const Header) usize {
+    var pos = start_pos;
+    for (hdrs) |h| {
+        @memcpy(dst[pos .. pos + h.name.len], h.name);
+        pos += h.name.len;
+        dst[pos] = ':';
+        dst[pos + 1] = ' ';
+        pos += 2;
+        @memcpy(dst[pos .. pos + h.value.len], h.value);
+        pos += h.value.len;
+        dst[pos] = '\r';
+        dst[pos + 1] = '\n';
+        pos += 2;
+    }
+    dst[pos] = '\r';
+    dst[pos + 1] = '\n';
+    return pos + 2;
 }
 
 const State = enum {
@@ -319,17 +349,35 @@ pub const Writer = struct {
         try validMethod(method);
         try validTarget(target);
         const ver = try normalizeVersion(version);
-        try validateHeaders(hdrs);
-        try self.w(method);
-        try self.w(" ");
-        try self.w(target);
-        try self.w(" HTTP/");
-        try self.w(ver);
-        try self.w("\r\n");
-        try self.writeHeaders(hdrs);
-        const framing_ = bodyStateFor(hdrs);
-        self.state = framing_.state;
-        self.body_remaining = framing_.length;
+        const summary = try inspectHeaders(hdrs);
+
+        // "<method> <target> HTTP/<ver>\r\n" + headers + "\r\n"
+        const line_prefix = std.math.add(usize, method.len, target.len) catch return error.OutOfMemory;
+        const line_len = std.math.add(usize, line_prefix, 9 + ver.len) catch return error.OutOfMemory;
+        const total = std.math.add(usize, line_len, summary.wire_len) catch return error.OutOfMemory;
+        self.out.ensureUnusedCapacity(self.gpa, total) catch return error.OutOfMemory;
+
+        const dst = self.out.unusedCapacitySlice()[0..total];
+        var pos: usize = 0;
+        @memcpy(dst[pos .. pos + method.len], method);
+        pos += method.len;
+        dst[pos] = ' ';
+        pos += 1;
+        @memcpy(dst[pos .. pos + target.len], target);
+        pos += target.len;
+        @memcpy(dst[pos .. pos + 6], " HTTP/");
+        pos += 6;
+        @memcpy(dst[pos .. pos + ver.len], ver);
+        pos += ver.len;
+        dst[pos] = '\r';
+        dst[pos + 1] = '\n';
+        pos += 2;
+        pos = writeHeadersTo(dst, pos, hdrs);
+        std.debug.assert(pos == total);
+        self.out.items.len += total;
+
+        self.state = summary.framing.state;
+        self.body_remaining = summary.framing.length;
     }
 
     /// Serialize a status-line + headers. `request_method` is the method this
@@ -337,22 +385,20 @@ pub const Writer = struct {
     /// is bodyless (RFC 9112 6.3), so the caller never tracks framing by hand.
     pub fn sendResponse(self: *Writer, version: []const u8, status: u16, reason: []const u8, hdrs: []const Header, request_method: []const u8) WriteError!void {
         if (self.state != .idle) return error.MessageNotEnded;
-        if (responseForbidsTransferEncoding(request_method, status) and hasHeader(hdrs, "transfer-encoding")) return error.InvalidField;
-        // A response that switches protocols has no body to frame (RFC 9110 8.6, 9.3.6).
-        if (responseSwitchesProtocol(request_method, status) and hasHeader(hdrs, "content-length")) {
-            return error.InvalidField;
-        }
         const ver = try normalizeVersion(version);
         // HTTP/1.0 has no 101 (RFC 9110 7.8).
         if (status == 101 and std.mem.eql(u8, ver, "1.0")) return error.InvalidField;
-        try self.writeStatusLine(ver, status, reason, hdrs);
+        const summary = try inspectHeaders(hdrs);
+        if (responseForbidsTransferEncoding(request_method, status) and summary.has_te) return error.InvalidField;
+        // A response that switches protocols has no body to frame (RFC 9110 8.6, 9.3.6).
+        if (responseSwitchesProtocol(request_method, status) and summary.has_cl) return error.InvalidField;
+        try self.writeStatusLine(ver, status, reason, hdrs, summary.wire_len);
         if (responseIsBodyless(request_method, status)) {
             self.state = .body_none;
             self.body_remaining = 0;
         } else {
-            const framing_ = bodyStateFor(hdrs);
-            self.state = framing_.state;
-            self.body_remaining = framing_.length;
+            self.state = summary.framing.state;
+            self.body_remaining = summary.framing.length;
         }
     }
 
@@ -366,36 +412,39 @@ pub const Writer = struct {
     pub fn sendInformational(self: *Writer, status: u16, hdrs: []const Header) WriteError!void {
         if (self.state != .idle) return error.MessageNotEnded;
         if (status / 100 != 1 or status == 101) return error.InvalidField;
-        if (hasHeader(hdrs, "transfer-encoding")) return error.InvalidField;
-        try self.writeStatusLine("1.1", status, reasonPhrase(status), hdrs);
+        const summary = try inspectHeaders(hdrs);
+        if (summary.has_te) return error.InvalidField;
+        try self.writeStatusLine("1.1", status, reasonPhrase(status), hdrs, summary.wire_len);
     }
 
-    fn writeStatusLine(self: *Writer, version: []const u8, status: u16, reason: []const u8, hdrs: []const Header) WriteError!void {
+    fn writeStatusLine(self: *Writer, version: []const u8, status: u16, reason: []const u8, hdrs: []const Header, headers_wire_len: usize) WriteError!void {
         if (status < 100 or status > 599) return error.InvalidField;
         try validReasonPhrase(reason);
-        try validateHeaders(hdrs);
-        try self.w("HTTP/");
-        try self.w(version);
-        try self.w(" ");
-        var buf: [3]u8 = undefined;
-        buf[0] = '0' + @as(u8, @intCast((status / 100) % 10));
-        buf[1] = '0' + @as(u8, @intCast((status / 10) % 10));
-        buf[2] = '0' + @as(u8, @intCast(status % 10));
-        try self.w(&buf);
-        try self.w(" ");
-        try self.w(reason);
-        try self.w("\r\n");
-        try self.writeHeaders(hdrs);
-    }
+        // "HTTP/<ver> <3-digit> <reason>\r\n" + headers + "\r\n"
+        const line_len = std.math.add(usize, 12 + version.len, reason.len) catch return error.OutOfMemory;
+        const total = std.math.add(usize, line_len, headers_wire_len) catch return error.OutOfMemory;
+        self.out.ensureUnusedCapacity(self.gpa, total) catch return error.OutOfMemory;
 
-    fn writeHeaders(self: *Writer, hdrs: []const Header) WriteError!void {
-        for (hdrs) |h| {
-            try self.w(h.name);
-            try self.w(": ");
-            try self.w(h.value);
-            try self.w("\r\n");
-        }
-        try self.w("\r\n");
+        const dst = self.out.unusedCapacitySlice()[0..total];
+        var pos: usize = 0;
+        @memcpy(dst[pos .. pos + 5], "HTTP/");
+        pos += 5;
+        @memcpy(dst[pos .. pos + version.len], version);
+        pos += version.len;
+        dst[pos] = ' ';
+        dst[pos + 1] = '0' + @as(u8, @intCast((status / 100) % 10));
+        dst[pos + 2] = '0' + @as(u8, @intCast((status / 10) % 10));
+        dst[pos + 3] = '0' + @as(u8, @intCast(status % 10));
+        dst[pos + 4] = ' ';
+        pos += 5;
+        @memcpy(dst[pos .. pos + reason.len], reason);
+        pos += reason.len;
+        dst[pos] = '\r';
+        dst[pos + 1] = '\n';
+        pos += 2;
+        pos = writeHeadersTo(dst, pos, hdrs);
+        std.debug.assert(pos == total);
+        self.out.items.len += total;
     }
 
     /// Serialize a run of body bytes, chunk-framing them if the head declared
@@ -426,18 +475,21 @@ pub const Writer = struct {
     pub fn endMessage(self: *Writer, trailers: []const Header) WriteError!void {
         switch (self.state) {
             .body_chunked => {
-                try validateHeaders(trailers);
-                for (trailers) |tr| {
-                    if (!headers_mod.trailerFieldAllowed(tr.name)) return error.InvalidField;
+                if (trailers.len == 0) {
+                    try self.w("0\r\n\r\n");
+                } else {
+                    const summary = try inspectHeaders(trailers);
+                    for (trailers) |tr| {
+                        if (!headers_mod.trailerFieldAllowed(tr.name)) return error.InvalidField;
+                    }
+                    const total = std.math.add(usize, 3, summary.wire_len) catch return error.OutOfMemory;
+                    self.out.ensureUnusedCapacity(self.gpa, total) catch return error.OutOfMemory;
+                    const dst = self.out.unusedCapacitySlice()[0..total];
+                    @memcpy(dst[0..3], "0\r\n");
+                    const pos = writeHeadersTo(dst, 3, trailers);
+                    std.debug.assert(pos == total);
+                    self.out.items.len += total;
                 }
-                try self.w("0\r\n");
-                for (trailers) |tr| {
-                    try self.w(tr.name);
-                    try self.w(": ");
-                    try self.w(tr.value);
-                    try self.w("\r\n");
-                }
-                try self.w("\r\n");
             },
             .body_length => {
                 if (self.body_remaining != 0) return error.BodyTooShort;
@@ -453,31 +505,6 @@ pub const Writer = struct {
 };
 
 const BodyFraming = struct { state: State, length: u64 = 0 };
-
-/// Pick the body state from the headers the caller supplied: chunked if
-/// Transfer-Encoding is present, else length if Content-Length is present, else
-/// none. For a fixed length, also returns the declared count so the writer can
-/// hold the caller to it. The caller is trusted to provide consistent framing
-/// headers (validateFraming already rejected the ambiguous combinations).
-fn bodyStateFor(hdrs: []const Header) BodyFraming {
-    for (hdrs) |h| {
-        if (eqIgnoreCase(h.name, "transfer-encoding")) return .{ .state = .body_chunked };
-    }
-    for (hdrs) |h| {
-        if (eqIgnoreCase(h.name, "content-length")) {
-            const n = parseLength(trimOws(h.value));
-            return if (n == 0) .{ .state = .body_none } else .{ .state = .body_length, .length = n };
-        }
-    }
-    return .{ .state = .body_none };
-}
-
-/// Parse a Content-Length. validateFraming already rejected non-digit,
-/// overflowing, and conflicting values, so this only sees an empty value (an
-/// empty Content-Length frames no body) or a parseable one.
-fn parseLength(v: []const u8) u64 {
-    return ascii.parseDecimal(u64, v) orelse 0;
-}
 
 const t = std.testing;
 
@@ -947,6 +974,52 @@ test "appendChunkedRaw flushes retained chunk and optional terminator atomically
                 return err;
             };
             try t.expectEqualStrings("1000\r\n" ++ big ++ "\r\n0\r\n\r\n", wr.pending());
+        }
+    }.run, .{});
+}
+
+test "sendResponse, sendRequest, sendInformational, and chunked trailers are atomic on OOM" {
+    const hdrs = [_]Header{
+        .{ .name = "Content-Type", .value = "application/json" },
+        .{ .name = "X-Custom", .value = "value" },
+        .{ .name = "Transfer-Encoding", .value = "chunked" },
+    };
+    const big_trailer_val = [_]u8{'a'} ** 512;
+    const trailers = [_]Header{
+        .{ .name = "X-Checksum", .value = &big_trailer_val },
+    };
+    try t.checkAllAllocationFailures(t.allocator, struct {
+        fn run(gpa: std.mem.Allocator) !void {
+            var wr_resp = Writer.init(gpa);
+            defer wr_resp.deinit();
+            wr_resp.sendResponse("1.1", 200, "OK", &hdrs, "GET") catch |err| {
+                try t.expectEqual(@as(usize, 0), wr_resp.pending().len);
+                try t.expectEqual(State.idle, wr_resp.state);
+                return err;
+            };
+            const head_len = wr_resp.pending().len;
+            wr_resp.endMessage(&trailers) catch |err| {
+                try t.expectEqual(head_len, wr_resp.pending().len);
+                try t.expectEqual(State.body_chunked, wr_resp.state);
+                return err;
+            };
+            try t.expectEqualStrings("0\r\nX-Checksum: " ++ big_trailer_val ++ "\r\n\r\n", wr_resp.pending()[head_len..]);
+
+            var wr_req = Writer.init(gpa);
+            defer wr_req.deinit();
+            wr_req.sendRequest("GET", "/items", "1.1", &.{.{ .name = "Host", .value = "example.com" }}) catch |err| {
+                try t.expectEqual(@as(usize, 0), wr_req.pending().len);
+                try t.expectEqual(State.idle, wr_req.state);
+                return err;
+            };
+
+            var wr_info = Writer.init(gpa);
+            defer wr_info.deinit();
+            wr_info.sendInformational(103, &.{.{ .name = "Link", .value = "</app.css>; rel=preload" }}) catch |err| {
+                try t.expectEqual(@as(usize, 0), wr_info.pending().len);
+                try t.expectEqual(State.idle, wr_info.state);
+                return err;
+            };
         }
     }.run, .{});
 }
