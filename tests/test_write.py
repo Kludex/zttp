@@ -513,7 +513,7 @@ def test_fixed_length_passthrough_errors_preserve_state() -> None:
 
 
 def test_fixed_length_passthrough_releases_reference_on_dealloc() -> None:
-    body = b"z" * 4096
+    body = bytes(4096)
     conn = zttp.Connection(zttp.SERVER)
     conn.send_response(200, [(b"Content-Length", str(len(body)).encode())])
     conn.data_to_send()
@@ -522,3 +522,80 @@ def test_fixed_length_passthrough_releases_reference_on_dealloc() -> None:
     assert sys.getrefcount(body) == before + 1
     del conn
     assert sys.getrefcount(body) == before
+
+
+def test_chunked_passthrough_single_and_combined_end() -> None:
+    conn = zttp.Connection(zttp.SERVER)
+    chunk = b"a" * 4096
+
+    # Drain chunk, then drain terminator separately.
+    conn.send_response(200, [(b"Transfer-Encoding", b"chunked")])
+    assert conn.data_to_send() == b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+    conn.send_data(chunk)
+    conn.send_data(b"")
+    assert conn.data_to_send() == b"1000\r\n" + chunk + b"\r\n"
+    conn.end_message()
+    assert conn.data_to_send() == b"0\r\n\r\n"
+
+    # Combine retained chunk and terminator in one data_to_send().
+    conn.send_response(200, [(b"Transfer-Encoding", b"chunked")])
+    conn.data_to_send()
+    conn.send_data(chunk)
+    conn.end_message()
+    assert conn.data_to_send() == b"1000\r\n" + chunk + b"\r\n0\r\n\r\n"
+
+    # Explicit empty trailer list also uses the combined terminator path.
+    conn.send_response(200, [(b"Transfer-Encoding", b"chunked")])
+    conn.data_to_send()
+    conn.send_data(b"hi")
+    conn.end_message([])
+    assert conn.data_to_send() == b"2\r\nhi\r\n0\r\n\r\n"
+
+
+def test_chunked_passthrough_flushes_for_trailers_second_chunk_and_next_head() -> None:
+    conn = zttp.Connection(zttp.SERVER)
+
+    # Trailers flush the retained chunk into the wire buffer before 0-chunk + trailers.
+    conn.send_response(200, [(b"Transfer-Encoding", b"chunked")])
+    conn.data_to_send()
+    conn.send_data(b"data")
+    conn.end_message([(b"X-Digest", b"ok")])
+    assert conn.data_to_send() == b"4\r\ndata\r\n0\r\nX-Digest: ok\r\n\r\n"
+
+    # Two chunks without draining in between preserve wire order.
+    conn.send_response(200, [(b"Transfer-Encoding", b"chunked")])
+    conn.data_to_send()
+    conn.send_data(b"Wiki")
+    conn.send_data(b"pedia")
+    conn.end_message()
+    assert conn.data_to_send() == b"4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n"
+
+    # Undrained chunk + end_message followed by next response preserves wire order.
+    conn.send_response(200, [(b"Transfer-Encoding", b"chunked")])
+    conn.data_to_send()
+    conn.send_data(b"one")
+    conn.end_message()
+    conn.send_response(204)
+    conn.end_message()
+    assert conn.data_to_send() == b"3\r\none\r\n0\r\n\r\nHTTP/1.1 204 No Content\r\n\r\n"
+
+    # Mutable buffer is still copied immediately rather than retained.
+    conn.send_response(200, [(b"Transfer-Encoding", b"chunked")])
+    conn.data_to_send()
+    mutable = bytearray(b"hello")
+    conn.send_data(mutable)
+    mutable[:] = b"XXXXX"
+    conn.end_message()
+    assert conn.data_to_send() == b"5\r\nhello\r\n0\r\n\r\n"
+
+
+def test_chunked_passthrough_releases_reference_on_dealloc() -> None:
+    chunk = bytes(4096)
+    conn = zttp.Connection(zttp.SERVER)
+    conn.send_response(200, [(b"Transfer-Encoding", b"chunked")])
+    conn.data_to_send()
+    before = sys.getrefcount(chunk)
+    conn.send_data(chunk)
+    assert sys.getrefcount(chunk) == before + 1
+    del conn
+    assert sys.getrefcount(chunk) == before

@@ -140,45 +140,75 @@ const PendingInput = struct {
     }
 };
 
-/// Zero-copy output path: retains a caller-owned immutable `bytes` object for
-/// a fixed-length HTTP/1.1 body so `data_to_send()` can hand it back directly
-/// without copying into or out of `Writer.out`.
+/// Zero-copy / single-copy output path: retains a caller-owned immutable `bytes`
+/// object outside `Writer.out` so `data_to_send()` either hands it back directly
+/// (fixed-length) or writes one chunk-framed `PyBytes` without double-copying
+/// through `Writer.out`.
 const PendingOutput = struct {
+    const Mode = enum { raw, chunked };
+
     owner: py.Object = null,
     bytes: []const u8 = &.{},
+    mode: Mode = .raw,
+    end_chunked: bool = false,
 
     fn hasData(self: *const PendingOutput) bool {
         return self.owner != null;
     }
 
-    fn retain(self: *PendingOutput, owner: py.Object, bytes: []const u8) void {
+    fn retain(self: *PendingOutput, owner: py.Object, bytes: []const u8, mode: Mode) void {
         std.debug.assert(owner != null);
         std.debug.assert(bytes.len > 0);
         std.debug.assert(self.owner == null);
         py.incref(owner);
         self.owner = owner;
         self.bytes = bytes;
+        self.mode = mode;
+        self.end_chunked = false;
     }
 
-    fn take(self: *PendingOutput) ?py.Object {
-        const out = self.owner orelse return null;
+    fn take(self: *PendingOutput) py.Object {
+        const owner = self.owner.?;
+        if (self.mode == .raw) {
+            self.owner = null;
+            self.bytes = &.{};
+            return owner;
+        }
+        var size_buf: [18]u8 = undefined;
+        const prefix = std.fmt.bufPrint(&size_buf, "{x}\r\n", .{self.bytes.len}) catch unreachable;
+        const trailer: []const u8 = if (self.end_chunked) "\r\n0\r\n\r\n" else "\r\n";
+        const total = std.math.add(usize, prefix.len + trailer.len, self.bytes.len) catch {
+            _ = c.PyErr_NoMemory();
+            return null;
+        };
+        const out = py.allocBytes(total) orelse return null;
+        @memcpy(out.buf[0..prefix.len], prefix);
+        @memcpy(out.buf[prefix.len .. prefix.len + self.bytes.len], self.bytes);
+        @memcpy(out.buf[prefix.len + self.bytes.len ..], trailer);
+        py.decref(owner);
         self.owner = null;
         self.bytes = &.{};
-        return out;
+        self.end_chunked = false;
+        return out.obj;
     }
 
     fn flushInto(self: *PendingOutput, writer: *Writer) core.h1.writer.WriteError!void {
         if (self.owner == null) return;
-        try writer.appendRaw(self.bytes);
+        switch (self.mode) {
+            .raw => try writer.appendRaw(self.bytes),
+            .chunked => try writer.appendChunkedRaw(self.bytes, self.end_chunked),
+        }
         py.decref(self.owner);
         self.owner = null;
         self.bytes = &.{};
+        self.end_chunked = false;
     }
 
     fn deinit(self: *PendingOutput) void {
         py.xdecref(self.owner);
         self.owner = null;
         self.bytes = &.{};
+        self.end_chunked = false;
     }
 };
 
@@ -644,11 +674,17 @@ const H1Engine = struct {
 
     fn sendData(self: *H1Engine, data: []const u8, stable_owner: py.Object) py.Object {
         const w = self.ensureWriter() orelse return null;
-        if (data.len == 0 and w.state == .body_length) return py.none();
-        if (stable_owner != null and data.len > 0 and !self.pending_out.hasData() and w.canPassthroughData()) {
-            w.accountBodyLength(data.len) catch |err| return raiseWrite(err);
-            self.pending_out.retain(stable_owner, data);
-            return py.none();
+        if (data.len == 0 and (w.state == .body_length or w.state == .body_chunked)) return py.none();
+        if (stable_owner != null and data.len > 0 and !self.pending_out.hasData()) {
+            if (w.canPassthroughData()) {
+                w.accountBodyLength(data.len) catch |err| return raiseWrite(err);
+                self.pending_out.retain(stable_owner, data, .raw);
+                return py.none();
+            }
+            if (w.canPassthroughChunked()) {
+                self.pending_out.retain(stable_owner, data, .chunked);
+                return py.none();
+            }
         }
         self.pending_out.flushInto(w) catch |err| return raiseWrite(err);
         w.sendData(data) catch |err| return raiseWrite(err);
@@ -3442,15 +3478,21 @@ fn end_message(self_obj: ?*c.PyObject, args: ?*c.PyObject) callconv(.c) py.Objec
     var hdrs_seq: ?*c.PyObject = null;
     if (c.PyArg_ParseTuple(args, "|O", &hdrs_seq) == 0) return null;
     const w = e.ensureWriter() orelse return null;
-    std.debug.assert(!e.pending_out.hasData() or w.state != .body_chunked);
-    if (hdrs_seq == null or py.isNone(hdrs_seq)) {
-        w.endMessage(&.{}) catch |err| return raiseWrite(err);
-    } else {
-        var hdrs = BorrowedHeaders{};
-        defer hdrs.deinit();
+    var hdrs = BorrowedHeaders{};
+    defer hdrs.deinit();
+    if (hdrs_seq != null and !py.isNone(hdrs_seq)) {
         if (!hdrs.borrow(hdrs_seq)) return null;
-        w.endMessage(hdrs.headers) catch |err| return raiseWrite(err);
     }
+    if (w.state == .body_chunked and e.pending_out.hasData()) {
+        if (hdrs.headers.len == 0) {
+            std.debug.assert(e.pending_out.mode == .chunked and !e.pending_out.end_chunked);
+            e.pending_out.end_chunked = true;
+            w.finishChunked();
+            return py.none();
+        }
+        e.pending_out.flushInto(w) catch |err| return raiseWrite(err);
+    }
+    w.endMessage(hdrs.headers) catch |err| return raiseWrite(err);
     return py.none();
 }
 
@@ -3460,9 +3502,9 @@ fn data_to_send(self_obj: ?*c.PyObject, _: ?*c.PyObject) callconv(.c) py.Object 
     const pending = switch (engine.*) {
         .h2 => |*e| e.writer.pending(),
         .h1 => |*e| blk: {
-            if (e.pending_out.take()) |out| {
+            if (e.pending_out.hasData()) {
                 std.debug.assert(e.writer == null or e.writer.?.pending().len == 0);
-                return out;
+                return e.pending_out.take();
             }
             break :blk if (e.writer) |w| w.pending() else "";
         },
