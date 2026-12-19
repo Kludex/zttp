@@ -1524,9 +1524,6 @@ pub const Connection = struct {
         const qpack_cp = try self.encodeFieldSection(&section, id, all.items);
         errdefer self.qpack_enc_state.forgetSection(qpack_cp);
 
-        var frame: std.ArrayListUnmanaged(u8) = .empty;
-        defer frame.deinit(self.gpa);
-        h3_frame.append(&frame, self.gpa, .headers, section.items) catch return error.OutOfMemory;
         const already_bodyless = self.send_bodyless.contains(id);
         if (!already_bodyless and (status == 204 or status == 304)) {
             self.send_bodyless.put(self.gpa, id, {}) catch return error.OutOfMemory;
@@ -1534,7 +1531,7 @@ pub const Connection = struct {
         }
         try self.installSendContentLength(id, content_length);
         errdefer self.clearSendBodyAccounting(id);
-        try self.streamSend(id, frame.items, false);
+        try self.streamSendFrame(id, .headers, section.items, false);
         try self.setSendState(id, .headers_sent);
     }
 
@@ -1565,10 +1562,7 @@ pub const Connection = struct {
         const qpack_cp = try self.encodeFieldSection(&section, id, all.items);
         errdefer self.qpack_enc_state.forgetSection(qpack_cp);
 
-        var frame: std.ArrayListUnmanaged(u8) = .empty;
-        defer frame.deinit(self.gpa);
-        h3_frame.append(&frame, self.gpa, .headers, section.items) catch return error.OutOfMemory;
-        try self.streamSend(id, frame.items, false);
+        try self.streamSendFrame(id, .headers, section.items, false);
     }
 
     /// Whether the client can open another request stream without exceeding
@@ -1652,16 +1646,13 @@ pub const Connection = struct {
         const qpack_cp = try self.encodeFieldSection(&section, id, all.items);
         errdefer self.qpack_enc_state.forgetSection(qpack_cp);
 
-        var frame: std.ArrayListUnmanaged(u8) = .empty;
-        defer frame.deinit(self.gpa);
-        h3_frame.append(&frame, self.gpa, .headers, section.items) catch return error.OutOfMemory;
         const gop = self.streams.getOrPut(self.gpa, id) catch return error.OutOfMemory;
         if (!gop.found_existing) gop.value_ptr.* = .{};
         gop.value_ptr.head_response = eql(method, "HEAD");
         try self.installSendContentLength(id, content_length);
         errdefer self.clearSendBodyAccounting(id);
         if (end_stream) try self.checkSendContentComplete(id);
-        try self.streamSend(id, frame.items, end_stream);
+        try self.streamSendFrame(id, .headers, section.items, end_stream);
         try self.setSendState(id, if (end_stream) .fin_sent else .headers_sent);
         self.next_request_stream_id = std.math.add(u64, id, 4) catch return error.H3Error;
         if (self.next_request_stream_id > varint.MAX and id != varint.MAX) {
@@ -1676,10 +1667,7 @@ pub const Connection = struct {
         if (self.peekSendState(id) != .headers_sent) return error.H3Error; // DATA only after HEADERS, before FIN
         if (data.len > 0 and self.send_bodyless.contains(id)) return error.H3Error;
         const body_sent = try self.checkedSendBodyTotal(id, data.len);
-        var frame: std.ArrayListUnmanaged(u8) = .empty;
-        defer frame.deinit(self.gpa);
-        h3_frame.append(&frame, self.gpa, .data, data) catch return error.OutOfMemory;
-        try self.streamSend(id, frame.items, false);
+        try self.streamSendFrame(id, .data, data, false);
         self.commitSendBodyTotal(id, body_sent);
     }
 
@@ -1711,10 +1699,7 @@ pub const Connection = struct {
         const qpack_cp = try self.encodeFieldSection(&section, id, trailers);
         errdefer self.qpack_enc_state.forgetSection(qpack_cp);
 
-        var frame: std.ArrayListUnmanaged(u8) = .empty;
-        defer frame.deinit(self.gpa);
-        h3_frame.append(&frame, self.gpa, .headers, section.items) catch return error.OutOfMemory;
-        try self.streamSend(id, frame.items, true);
+        try self.streamSendFrame(id, .headers, section.items, true);
         self.setSendState(id, .fin_sent) catch unreachable; // capacity reserved above
     }
 
@@ -1795,10 +1780,20 @@ pub const Connection = struct {
     }
 
     fn streamSend(self: *Connection, id: u64, bytes: []const u8, fin: bool) Error!void {
-        self.qc.sendStreamData(id, bytes, fin) catch |e| switch (e) {
+        return self.streamSendPair(id, &.{}, bytes, fin);
+    }
+
+    fn streamSendPair(self: *Connection, id: u64, prefix: []const u8, payload: []const u8, fin: bool) Error!void {
+        self.qc.sendStreamDataPair(id, prefix, payload, fin) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.H3Error, // FinalSizeError etc.
         };
+    }
+
+    fn streamSendFrame(self: *Connection, id: u64, ftype: h3_frame.FrameType, payload: []const u8, fin: bool) Error!void {
+        var hdr_buf: [16]u8 = undefined;
+        const hdr = h3_frame.encodeHeader(&hdr_buf, ftype, payload.len) catch return error.H3Error;
+        return self.streamSendPair(id, hdr, payload, fin);
     }
 };
 
