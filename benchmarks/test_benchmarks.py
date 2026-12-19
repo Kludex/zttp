@@ -10,6 +10,8 @@ iterations.
 
 from __future__ import annotations
 
+import h2.config
+import h2.connection
 import pytest
 from pytest_codspeed import BenchmarkFixture
 
@@ -218,9 +220,47 @@ def _encode_h2_responses(count: int) -> tuple[bytes, bytes]:
     return client_wire, server.data_to_send()
 
 
+def _encode_h2_requests_huffman(
+    headers: list[tuple[bytes, bytes]],
+    count: int,
+    *,
+    path: bytes = b"/",
+) -> bytes:
+    enc = h2.connection.H2Connection(config=h2.config.H2Configuration(client_side=True))
+    enc.initiate_connection()
+    authority = next(v for k, v in headers if k == b"host")
+    base_regular = [(k, v) for k, v in headers if k != b"host"]
+    for i in range(count):
+        # Vary per-stream values so every stream exercises Huffman literal decoding
+        # rather than hitting the HPACK dynamic table after stream 1.
+        suffix = f"-{i:02d}".encode()
+        stream_headers = [
+            (b":method", b"GET"),
+            (b":scheme", b"https"),
+            (b":authority", authority),
+            (b":path", path + (b"&req=" if b"?" in path else b"?req=") + suffix[1:]),
+            *((k, v + suffix if k in (b"x-request-id", b"cookie", b"authorization") else v) for k, v in base_regular),
+        ]
+        enc.send_headers(1 + i * 2, stream_headers, end_stream=True)
+    wire = enc.data_to_send()
+    # Sanity-check once at import time that zttp parses all `count` streams cleanly.
+    verify = zttp.Connection(zttp.SERVER, protocol=zttp.HTTP2)
+    verify.receive_data(wire)
+    requests = 0
+    while (ev := verify.next_event()) is not zttp.NEED_DATA:
+        if isinstance(ev, zttp.Request):
+            requests += 1
+    assert requests == count
+    return wire
+
+
 H2_WIRE_16_GET = _encode_h2_requests(H2_GET_HEADERS, 16)
 H2_WIRE_16_CHROME = _encode_h2_requests(H2_CHROME_HEADERS, 16)
 H2_WIRE_16_PROXIED = _encode_h2_requests(H2_PROXIED_HEADERS, 16, path=b"/api/v1/users/123?include=profile")
+H2_WIRE_16_CHROME_HUFFMAN = _encode_h2_requests_huffman(H2_CHROME_HEADERS, 16)
+H2_WIRE_16_PROXIED_HUFFMAN = _encode_h2_requests_huffman(
+    H2_PROXIED_HEADERS, 16, path=b"/api/v1/users/123?include=profile"
+)
 H2_WIRE_UPLOAD_16K = _encode_h2_requests(
     [(b"host", b"files.example.com"), (b"content-type", b"application/octet-stream"), (b"content-length", b"16384")],
     1,
@@ -533,6 +573,24 @@ def test_h1_keep_alive_cycle(benchmark: BenchmarkFixture) -> None:
     ],
 )
 def test_h2_parse_requests_multiplexed(benchmark: BenchmarkFixture, wire: bytes) -> None:
+    def run() -> None:
+        for _ in range(10):
+            server = zttp.Connection(zttp.SERVER, protocol=zttp.HTTP2)
+            server.receive_data(wire)
+            while server.next_event() is not zttp.NEED_DATA:
+                pass
+
+    benchmark(run)
+
+
+@pytest.mark.parametrize(
+    "wire",
+    [
+        pytest.param(H2_WIRE_16_CHROME_HUFFMAN, id="16_chrome"),
+        pytest.param(H2_WIRE_16_PROXIED_HUFFMAN, id="16_proxied"),
+    ],
+)
+def test_h2_parse_requests_huffman(benchmark: BenchmarkFixture, wire: bytes) -> None:
     def run() -> None:
         for _ in range(10):
             server = zttp.Connection(zttp.SERVER, protocol=zttp.HTTP2)
