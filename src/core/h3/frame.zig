@@ -73,6 +73,14 @@ pub fn isReservedHttp2(t: FrameType) bool {
     };
 }
 
+/// Encode a frame header (type + payload length varints) into a 16-byte stack
+/// buffer and return the written slice.
+pub fn encodeHeader(buf: *[16]u8, ftype: FrameType, payload_len: usize) varint.Error![]const u8 {
+    const type_slice = try varint.encode(buf[0..8], @intFromEnum(ftype));
+    const len_slice = try varint.encode(buf[type_slice.len .. type_slice.len + 8], payload_len);
+    return buf[0 .. type_slice.len + len_slice.len];
+}
+
 /// Append a frame to a growing buffer (the writer side). Used by the H3 writer to
 /// emit DATA/HEADERS/SETTINGS.
 pub fn append(list: *std.ArrayListUnmanaged(u8), gpa: std.mem.Allocator, ftype: FrameType, payload: []const u8) !void {
@@ -119,6 +127,25 @@ test "append round-trips through decode" {
     const d = try decode(buf.items);
     try std.testing.expectEqual(FrameType.data, d.frame.ftype);
     try std.testing.expectEqualStrings("hello", d.frame.payload);
+
+    var hdr_buf: [16]u8 = undefined;
+    const hdr = try encodeHeader(&hdr_buf, .data, "hello".len);
+    try std.testing.expectEqualSlices(u8, buf.items[0..2], hdr);
+
+    // Varint width boundaries (63->64, 16383->16384) and multi-byte grease frame type.
+    for ([_]struct { ftype: FrameType, len: usize }{
+        .{ .ftype = .data, .len = 63 },
+        .{ .ftype = .data, .len = 64 },
+        .{ .ftype = .headers, .len = 16383 },
+        .{ .ftype = .headers, .len = 16384 },
+        .{ .ftype = @enumFromInt(0x21 + 0x1f), .len = 64 },
+    }) |case| {
+        buf.clearRetainingCapacity();
+        try varint.append(&buf, gpa, @intFromEnum(case.ftype));
+        try varint.append(&buf, gpa, case.len);
+        const got = try encodeHeader(&hdr_buf, case.ftype, case.len);
+        try std.testing.expectEqualSlices(u8, buf.items, got);
+    }
 }
 
 test "isReserved matches the grease formula" {

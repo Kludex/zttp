@@ -1143,8 +1143,14 @@ pub const Connection = struct {
     /// queued-but-unsent buffer is bounded only by what the application writes; there
     /// is no write-side backpressure cap.
     pub fn sendStreamData(self: *Connection, id: u64, data: []const u8, fin: bool) Error!void {
+        return self.sendStreamDataPair(id, &.{}, data, fin);
+    }
+
+    /// Queue `prefix` followed by `data` atomically on stream `id`, reserving space
+    /// for both before mutating the send buffer so OOM never leaves a partial frame.
+    pub fn sendStreamDataPair(self: *Connection, id: u64, prefix: []const u8, data: []const u8, fin: bool) Error!void {
         const s = try self.sendStream(id);
-        s.write(data, fin) catch |e| switch (e) {
+        s.writePair(prefix, data, fin) catch |e| switch (e) {
             error.FinalSizeError => return error.FinalSizeError,
             error.StreamBufferExceeded => unreachable,
             error.OutOfMemory => return error.OutOfMemory,

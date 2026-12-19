@@ -335,9 +335,19 @@ pub const SendStream = struct {
     /// finished would exceed the final size (RFC 9000 4.5), so it is rejected; a write
     /// after a reset is likewise rejected (it would move the frozen reset final size).
     pub fn write(self: *SendStream, data: []const u8, fin: bool) Error!void {
-        if (self.reset_code != null and data.len != 0) return error.FinalSizeError;
-        if (self.fin and (data.len != 0 or !fin)) return error.FinalSizeError;
-        self.buf.appendSlice(self.gpa, data) catch return error.OutOfMemory;
+        return self.writePair(&.{}, data, fin);
+    }
+
+    /// Queue `prefix` followed by `data` atomically into the send buffer and/or
+    /// mark the stream finished, reserving space for both before mutating `buf`
+    /// so an allocation failure never leaves a partial frame header queued.
+    pub fn writePair(self: *SendStream, prefix: []const u8, data: []const u8, fin: bool) Error!void {
+        const total = std.math.add(usize, prefix.len, data.len) catch return error.OutOfMemory;
+        if (self.reset_code != null and total != 0) return error.FinalSizeError;
+        if (self.fin and (total != 0 or !fin)) return error.FinalSizeError;
+        self.buf.ensureUnusedCapacity(self.gpa, total) catch return error.OutOfMemory;
+        self.buf.appendSliceAssumeCapacity(prefix);
+        self.buf.appendSliceAssumeCapacity(data);
         if (fin) self.fin = true;
     }
 
@@ -832,4 +842,23 @@ test "SendStream.fullyAcked stays false until FIN or reset is acked" {
     try std.testing.expect(!reset_stream.fullyAcked());
     reset_stream.onResetAck();
     try std.testing.expect(reset_stream.fullyAcked());
+}
+
+test "SendStream.writePair reserves prefix and payload atomically on OOM" {
+    const payload = [_]u8{'x'} ** 1024;
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn run(gpa: std.mem.Allocator) !void {
+            var s = SendStream.init(gpa);
+            defer s.deinit();
+            try s.write("seed", false);
+            s.writePair(&.{ 0x00, 0x44, 0x00 }, &payload, true) catch |err| {
+                try std.testing.expectEqualStrings("seed", s.buf.items);
+                try std.testing.expect(!s.fin);
+                return err;
+            };
+            try std.testing.expectEqual(@as(usize, 4 + 3 + payload.len), s.buf.items.len);
+            try std.testing.expectEqualStrings("seed", s.buf.items[0..4]);
+            try std.testing.expect(s.fin);
+        }
+    }.run, .{});
 }
