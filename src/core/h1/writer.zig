@@ -413,7 +413,7 @@ pub const Writer = struct {
         if (self.state != .idle) return error.MessageNotEnded;
         if (status / 100 != 1 or status == 101) return error.InvalidField;
         const summary = try inspectHeaders(hdrs);
-        if (summary.has_te) return error.InvalidField;
+        if (summary.has_te or summary.has_cl) return error.InvalidField;
         try self.writeStatusLine("1.1", status, reasonPhrase(status), hdrs, summary.wire_len);
     }
 
@@ -654,11 +654,15 @@ test "messageComplete tracks whether the message in flight is fully written" {
     try t.expect(wr.messageComplete());
 }
 
-test "informational response rejects Transfer-Encoding before output" {
+test "informational response rejects Transfer-Encoding and Content-Length before output" {
     var wr = Writer.init(t.allocator);
     defer wr.deinit();
-    const hdrs = [_]Header{.{ .name = "Transfer-Encoding", .value = "chunked" }};
-    try t.expectError(error.InvalidField, wr.sendInformational(103, &hdrs));
+    const te = [_]Header{.{ .name = "Transfer-Encoding", .value = "chunked" }};
+    try t.expectError(error.InvalidField, wr.sendInformational(103, &te));
+    try t.expectEqualStrings("", wr.pending());
+
+    const cl = [_]Header{.{ .name = "Content-Length", .value = "0" }};
+    try t.expectError(error.InvalidField, wr.sendInformational(103, &cl));
     try t.expectEqualStrings("", wr.pending());
 }
 
