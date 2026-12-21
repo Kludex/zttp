@@ -159,6 +159,13 @@ def test_informational_rejects_transfer_encoding() -> None:
     assert conn.data_to_send() == b""
 
 
+def test_informational_rejects_content_length() -> None:
+    conn = zttp.Connection(zttp.SERVER)
+    with pytest.raises(zttp.LocalProtocolError):
+        conn.send_informational(103, [(b"Content-Length", b"0")])
+    assert conn.data_to_send() == b""
+
+
 def test_chunked_with_trailers() -> None:
     conn = zttp.Connection(zttp.SERVER)
     conn.send_response(200, [(b"Transfer-Encoding", b"chunked")])

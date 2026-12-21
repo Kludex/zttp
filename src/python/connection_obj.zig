@@ -1918,6 +1918,17 @@ fn lockedConnectionMethod(comptime method: anytype) *const @TypeOf(method) {
     }.call;
 }
 
+fn lockedConnectionFastcallMethod(comptime method: anytype) *const @TypeOf(method) {
+    return &struct {
+        fn call(self_obj: ?*c.PyObject, args: [*c]const ?*c.PyObject, nargs: py.ssize) callconv(.c) py.Object {
+            var critical_section: py.CriticalSection = .{};
+            critical_section.beginObject(self_obj.?);
+            defer critical_section.end();
+            return method(self_obj, args, nargs);
+        }
+    }.call;
+}
+
 fn connectionNeedsModuleLock(self_obj: ?*c.PyObject) bool {
     const self: *ConnectionObject = @ptrCast(self_obj.?);
     const engine = self.engine orelse return false;
@@ -3233,20 +3244,16 @@ fn h3RaiseLocal(e: core.h3.connection.Error) py.Object {
     };
 }
 
-fn send_request(self_obj: ?*c.PyObject, args: ?*c.PyObject) callconv(.c) py.Object {
+fn send_request(self_obj: ?*c.PyObject, args: [*c]const ?*c.PyObject, nargs: py.ssize) callconv(.c) py.Object {
     const self: *ConnectionObject = @ptrCast(self_obj.?);
     const engine = self.engine orelse return py.raiseRuntime("connection is closed");
-    var method: ?*c.PyObject = null;
-    var target: ?*c.PyObject = null;
-    var version: ?*c.PyObject = null;
-    var hdrs_seq: ?*c.PyObject = null;
-    if (c.PyArg_ParseTuple(args, "OOOO", &method, &target, &version, &hdrs_seq) == 0) return null;
-    const mb = py.asBytes(method) orelse return null;
-    const tb = py.asBytes(target) orelse return null;
-    const vb = py.asBytes(version) orelse return null;
+    if (nargs != 4) return py.raiseType("send_request() takes exactly 4 arguments");
+    const mb = py.asBytes(args[0]) orelse return null;
+    const tb = py.asBytes(args[1]) orelse return null;
+    const vb = py.asBytes(args[2]) orelse return null;
     var hdrs = BorrowedHeaders{};
     defer hdrs.deinit();
-    if (!hdrs.borrow(hdrs_seq)) return null;
+    if (!hdrs.borrow(args[3])) return null;
     switch (engine.*) {
         .h1 => |*e| {
             const w = e.ensureWriter() orelse return null;
@@ -3369,13 +3376,14 @@ fn initiate_upgrade_connection(self_obj: ?*c.PyObject, args: ?*c.PyObject, kwds:
     return handle;
 }
 
-fn send_response(self_obj: ?*c.PyObject, args: ?*c.PyObject) callconv(.c) py.Object {
+fn send_response(self_obj: ?*c.PyObject, args: [*c]const ?*c.PyObject, nargs: py.ssize) callconv(.c) py.Object {
     const self: *ConnectionObject = @ptrCast(self_obj.?);
     const e = h1(self) orelse return null; // HTTP/2 answers via a Stream (conn.stream(id))
-    var status: c_long = 0;
-    var hdrs_seq: ?*c.PyObject = null;
-    if (c.PyArg_ParseTuple(args, "l|O", &status, &hdrs_seq) == 0) return null;
+    if (nargs < 1 or nargs > 2) return py.raiseType("send_response() takes 1 or 2 positional arguments");
+    const status = c.PyLong_AsLong(args[0]);
+    if (status == -1 and py.errOccurred()) return null;
     if (status < 0 or status > 999) return py.raiseValue("status code out of range");
+    const hdrs_seq: ?*c.PyObject = if (nargs == 2) args[1] else null;
 
     var hdrs = BorrowedHeaders{};
     defer hdrs.deinit();
@@ -3432,7 +3440,7 @@ fn send_response(self_obj: ?*c.PyObject, args: ?*c.PyObject) callconv(.c) py.Obj
     const w = e.ensureWriter() orelse return null;
     e.pending_out.flushInto(w) catch |err| return raiseWrite(err);
     w.sendResponse("1.1", @intCast(status), rb, header_slice, e.message.framingMethod()) catch |err| return raiseWrite(err);
-    if (core.h1.connection.connectionHasClose(header_slice)) e.message.should_close = true;
+    if (!e.message.should_close and core.h1.connection.connectionHasClose(header_slice)) e.message.should_close = true;
     if (status >= 200 or status == 101) e.message.unanswered -|= 1;
     if (status == 100) e.message.continue_sent = true;
     if (switches) {
@@ -3442,14 +3450,15 @@ fn send_response(self_obj: ?*c.PyObject, args: ?*c.PyObject) callconv(.c) py.Obj
     return py.none();
 }
 
-fn send_informational(self_obj: ?*c.PyObject, args: ?*c.PyObject) callconv(.c) py.Object {
+fn send_informational(self_obj: ?*c.PyObject, args: [*c]const ?*c.PyObject, nargs: py.ssize) callconv(.c) py.Object {
     const self: *ConnectionObject = @ptrCast(self_obj.?);
     const e = h1(self) orelse return null;
-    var status: c_long = 0;
-    var hdrs_seq: ?*c.PyObject = null;
-    if (c.PyArg_ParseTuple(args, "l|O", &status, &hdrs_seq) == 0) return null;
+    if (nargs < 1 or nargs > 2) return py.raiseType("send_informational() takes 1 or 2 positional arguments");
+    const status = c.PyLong_AsLong(args[0]);
+    if (status == -1 and py.errOccurred()) return null;
     if (status < 100 or status > 199) return py.raiseValue("informational status code must be in 100..199");
     if (status == 101) return py.raiseValue("101 Switching Protocols is a terminal upgrade response, not interim");
+    const hdrs_seq: ?*c.PyObject = if (nargs == 2) args[1] else null;
     const w = e.ensureWriter() orelse return null;
     e.pending_out.flushInto(w) catch |err| return raiseWrite(err);
     if (hdrs_seq == null or py.isNone(hdrs_seq)) {
@@ -3472,11 +3481,11 @@ fn send_data(self_obj: ?*c.PyObject, arg: ?*c.PyObject) callconv(.c) py.Object {
     return e.sendData(data.bytes, data.stable_owner);
 }
 
-fn end_message(self_obj: ?*c.PyObject, args: ?*c.PyObject) callconv(.c) py.Object {
+fn end_message(self_obj: ?*c.PyObject, args: [*c]const ?*c.PyObject, nargs: py.ssize) callconv(.c) py.Object {
     const self: *ConnectionObject = @ptrCast(self_obj.?);
     const e = h1(self) orelse return null; // HTTP/2 ends a message via a Stream
-    var hdrs_seq: ?*c.PyObject = null;
-    if (c.PyArg_ParseTuple(args, "|O", &hdrs_seq) == 0) return null;
+    if (nargs > 1) return py.raiseType("end_message() takes at most 1 positional argument");
+    const hdrs_seq: ?*c.PyObject = if (nargs == 1) args[0] else null;
     const w = e.ensureWriter() orelse return null;
     var hdrs = BorrowedHeaders{};
     defer hdrs.deinit();
@@ -3927,11 +3936,11 @@ var h1_methods = [_]py.MethodDef{
     .{ .ml_name = "_next_event_eager_for_benchmark", .ml_meth = lockedConnectionMethod(next_event_eager_for_benchmark), .ml_flags = c.METH_NOARGS, .ml_doc = "Private benchmark control for comparing the legacy eager header list." },
     .{ .ml_name = "data_to_send", .ml_meth = lockedConnectionMethod(data_to_send), .ml_flags = c.METH_NOARGS, .ml_doc = "Return and clear the pending outgoing bytes." },
     .{ .ml_name = "start_next_cycle", .ml_meth = lockedConnectionMethod(next_message), .ml_flags = c.METH_NOARGS, .ml_doc = "Reset to read the next message on a keep-alive connection." },
-    .{ .ml_name = "send_request", .ml_meth = lockedConnectionMethod(send_request), .ml_flags = c.METH_VARARGS, .ml_doc = "Serialize a request head: send_request(method, target, version, headers)." },
-    .{ .ml_name = "send_response", .ml_meth = lockedConnectionMethod(send_response), .ml_flags = c.METH_VARARGS, .ml_doc = "Serialize a response head: send_response(status, headers=None). The reason phrase is derived from the status; the version is 1.1. Bodyless framing (HEAD / 204 / 304) is derived automatically." },
-    .{ .ml_name = "send_informational", .ml_meth = lockedConnectionMethod(send_informational), .ml_flags = c.METH_VARARGS, .ml_doc = "Serialize an interim 1xx response: send_informational(status, headers=None). The real response still follows on the same cycle." },
+    .{ .ml_name = "send_request", .ml_meth = @ptrCast(lockedConnectionFastcallMethod(send_request)), .ml_flags = c.METH_FASTCALL, .ml_doc = "Serialize a request head: send_request(method, target, version, headers)." },
+    .{ .ml_name = "send_response", .ml_meth = @ptrCast(lockedConnectionFastcallMethod(send_response)), .ml_flags = c.METH_FASTCALL, .ml_doc = "Serialize a response head: send_response(status, headers=None). The reason phrase is derived from the status; the version is 1.1. Bodyless framing (HEAD / 204 / 304) is derived automatically." },
+    .{ .ml_name = "send_informational", .ml_meth = @ptrCast(lockedConnectionFastcallMethod(send_informational)), .ml_flags = c.METH_FASTCALL, .ml_doc = "Serialize an interim 1xx response: send_informational(status, headers=None). The real response still follows on the same cycle." },
     .{ .ml_name = "send_data", .ml_meth = lockedConnectionMethod(send_data), .ml_flags = c.METH_O, .ml_doc = "Serialize a run of body bytes (chunk-framed if the head was chunked)." },
-    .{ .ml_name = "end_message", .ml_meth = lockedConnectionMethod(end_message), .ml_flags = c.METH_VARARGS, .ml_doc = "End the outgoing message: end_message(trailers=None)." },
+    .{ .ml_name = "end_message", .ml_meth = @ptrCast(lockedConnectionFastcallMethod(end_message)), .ml_flags = c.METH_FASTCALL, .ml_doc = "End the outgoing message: end_message(trailers=None)." },
     .{ .ml_name = "should_close", .ml_meth = lockedConnectionMethod(should_close), .ml_flags = c.METH_NOARGS, .ml_doc = "Whether the connection must close after the last request/response (Connection: close / HTTP/1.0 / close-delimited response). Covers both the head parsed from the peer and one serialized locally." },
     .{ .ml_name = "trailing_data", .ml_meth = lockedConnectionMethod(trailing_data), .ml_flags = c.METH_NOARGS, .ml_doc = "Return the bytes received but not parsed, for the protocol that takes the connection over: after a switch (a 101, or a 2xx to CONNECT), or on a server holding a complete Upgrade or CONNECT request." },
     .{ .ml_name = "upgrade", .ml_meth = lockedConnectionMethod(upgrade), .ml_flags = c.METH_NOARGS, .ml_doc = "The last request's Upgrade value if it asked to upgrade (Connection: upgrade), else None." },
