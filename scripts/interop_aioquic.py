@@ -13,7 +13,7 @@ from pathlib import Path
 import zttp
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.asymmetric import ec, ed25519, rsa
 from cryptography.x509.oid import NameOID
 
 
@@ -136,9 +136,7 @@ def obfuscated_ticket_age(age_add: int, issued_at: int, now: int) -> int:
 
 def assert_zttp_client_to_aioquic_server(tmp: Path) -> None:
     cert_path, key_path = make_cert_chain(tmp)
-    server_certificate = x509.load_pem_x509_certificate(cert_path.read_bytes()).public_bytes(
-        serialization.Encoding.DER
-    )
+    server_certificate = x509.load_pem_x509_certificate(cert_path.read_bytes()).public_bytes(serialization.Encoding.DER)
     server_config = QuicConfiguration(is_client=False, alpn_protocols=["h3"])
     server_config.load_cert_chain(str(cert_path), str(key_path))
     issued_tickets: list[object] = []
@@ -181,8 +179,7 @@ def assert_zttp_client_to_aioquic_server(tmp: Path) -> None:
         or tickets[0].max_early_data_size != MAX_EARLY_DATA
     ):
         raise SystemExit(
-            "zttp did not receive aioquic's NewSessionTicket: "
-            f"issued={issued_tickets!r} stored={tickets!r}"
+            f"zttp did not receive aioquic's NewSessionTicket: issued={issued_tickets!r} stored={tickets!r}"
         )
     ticket = tickets[0]
     if ticket.psk != issued_tickets[0].resumption_secret:
@@ -362,9 +359,7 @@ def assert_zttp_client_to_aioquic_server(tmp: Path) -> None:
 
 def assert_aioquic_client_to_zttp_retry_endpoint() -> None:
     endpoint = zttp.QuicEndpoint(
-        credentials=zttp.TlsCredentials(
-            certificate=make_zttp_server_cert_der(), private_key=b"\x42" * 32
-        ),
+        credentials=zttp.TlsCredentials(certificate=make_zttp_server_cert_der(), private_key=b"\x42" * 32),
         transport_params=ZTTP_SERVER_TRANSPORT_PARAMS,
         alpn=b"h3",
         retry=True,
@@ -417,9 +412,7 @@ def assert_aioquic_client_to_zttp_server() -> None:
     server = zttp.Connection(
         zttp.SERVER,
         protocol=zttp.HTTP3,
-        credentials=zttp.TlsCredentials(
-            certificate=make_zttp_server_cert_der(), private_key=b"\x42" * 32
-        ),
+        credentials=zttp.TlsCredentials(certificate=make_zttp_server_cert_der(), private_key=b"\x42" * 32),
         transport_params=ZTTP_SERVER_TRANSPORT_PARAMS,
         random=b"\xab" * 32,
         ephemeral_seed=b"\x33" * 32,
@@ -466,8 +459,7 @@ def assert_aioquic_client_to_zttp_server() -> None:
         client.receive_datagram(outbound.data, ("server", 4433), 0.011)
         drain_quic_to_h3(client, h3)
     if not any(
-        cid.sequence_number == 1 and cid.cid == b"server-cid-1"
-        for cid in getattr(client, "_peer_cid_available", [])
+        cid.sequence_number == 1 and cid.cid == b"server-cid-1" for cid in getattr(client, "_peer_cid_available", [])
     ):
         raise SystemExit("aioquic did not receive zttp's NEW_CONNECTION_ID")
     client.change_connection_id()
@@ -545,7 +537,11 @@ def assert_aioquic_client_to_zttp_server() -> None:
         raise SystemExit(f"aioquic did not receive the zttp response headers: {response_events!r}")
     if not response_data or response_data[0].data != b"ok":
         raise SystemExit(f"aioquic did not receive the zttp response body: {response_events!r}")
-    if len(response_headers) < 2 or (b"x-zttp-trailer", b"done") not in response_headers[-1].headers or not response_headers[-1].stream_ended:
+    if (
+        len(response_headers) < 2
+        or (b"x-zttp-trailer", b"done") not in response_headers[-1].headers
+        or not response_headers[-1].stream_ended
+    ):
         raise SystemExit(f"aioquic did not receive the zttp response trailers/end: {response_events!r}")
 
     issued_zttp_psk = server.send_session_ticket(
@@ -558,7 +554,9 @@ def assert_aioquic_client_to_zttp_server() -> None:
     )
     for outbound in server.data_to_send_with_addresses():
         if outbound.peer_address != migrated_client:
-            raise SystemExit(f"zttp NewSessionTicket was not routed to the validated migrated path: {outbound.peer_address!r}")
+            raise SystemExit(
+                f"zttp NewSessionTicket was not routed to the validated migrated path: {outbound.peer_address!r}"
+            )
         client.receive_datagram(outbound.data, ("server", 4433), 0.0303)
         drain_quic_to_h3(client, h3)
     if (
@@ -573,9 +571,7 @@ def assert_aioquic_client_to_zttp_server() -> None:
     resumed_server = zttp.Connection(
         zttp.SERVER,
         protocol=zttp.HTTP3,
-        credentials=zttp.TlsCredentials(
-            certificate=make_zttp_server_cert_der(), private_key=b"\x42" * 32
-        ),
+        credentials=zttp.TlsCredentials(certificate=make_zttp_server_cert_der(), private_key=b"\x42" * 32),
         transport_params=ZTTP_SERVER_TRANSPORT_PARAMS,
         random=b"\xac" * 32,
         ephemeral_seed=b"\x34" * 32,
@@ -611,8 +607,7 @@ def assert_aioquic_client_to_zttp_server() -> None:
             resumed_server.receive_datagram(datagram, 50_000, b"aioquic-early-client")
         except zttp.RemoteProtocolError as exc:
             raise SystemExit(
-                "zttp rejected aioquic's resumed 0-RTT datagram: "
-                f"close={resumed_server.close_info()!r} exc={exc}"
+                f"zttp rejected aioquic's resumed 0-RTT datagram: close={resumed_server.close_info()!r} exc={exc}"
             ) from exc
     early_events = []
     while True:
@@ -679,9 +674,7 @@ def assert_aioquic_client_to_zttp_server() -> None:
 
 def assert_udp_loopback_zttp_client_to_aioquic_server(tmp: Path, drop_first_server_datagram: bool = False) -> None:
     cert_path, key_path = make_cert_chain(tmp)
-    server_certificate = x509.load_pem_x509_certificate(cert_path.read_bytes()).public_bytes(
-        serialization.Encoding.DER
-    )
+    server_certificate = x509.load_pem_x509_certificate(cert_path.read_bytes()).public_bytes(serialization.Encoding.DER)
     server_config = QuicConfiguration(is_client=False, alpn_protocols=["h3"])
     server_config.load_cert_chain(str(cert_path), str(key_path))
 
@@ -750,7 +743,10 @@ def assert_udp_loopback_zttp_client_to_aioquic_server(tmp: Path, drop_first_serv
             for event in drain_quic_to_h3(server, h3):
                 if isinstance(event, HeadersReceived):
                     request_seen = True
-                    if (b":method", b"GET") not in event.headers or (b":path", b"/udp-loopback-zttp") not in event.headers:
+                    if (b":method", b"GET") not in event.headers or (
+                        b":path",
+                        b"/udp-loopback-zttp",
+                    ) not in event.headers:
                         raise SystemExit(f"aioquic UDP loopback received unexpected headers: {event.headers!r}")
                     h3.send_headers(event.stream_id, [(b":status", b"200"), (b"content-length", b"2")])
                     h3.send_data(event.stream_id, b"ok", end_stream=True)
@@ -828,9 +824,7 @@ def assert_udp_loopback_aioquic_client_to_zttp_server(drop_first_server_datagram
     server = zttp.Connection(
         zttp.SERVER,
         protocol=zttp.HTTP3,
-        credentials=zttp.TlsCredentials(
-            certificate=make_zttp_server_cert_der(), private_key=b"\x42" * 32
-        ),
+        credentials=zttp.TlsCredentials(certificate=make_zttp_server_cert_der(), private_key=b"\x42" * 32),
         transport_params=ZTTP_SERVER_TRANSPORT_PARAMS,
         random=b"\xad" * 32,
         ephemeral_seed=b"\x35" * 32,
@@ -975,14 +969,10 @@ def assert_udp_loopback_aioquic_client_to_zttp_server(drop_first_server_datagram
             responses = [event for event in client_events if isinstance(event, HeadersReceived)]
             bodies = [event for event in client_events if isinstance(event, DataReceived)]
             migrated_responses = [
-                event
-                for event in responses
-                if migrated_stream_id is not None and event.stream_id == migrated_stream_id
+                event for event in responses if migrated_stream_id is not None and event.stream_id == migrated_stream_id
             ]
             migrated_bodies = [
-                event
-                for event in bodies
-                if migrated_stream_id is not None and event.stream_id == migrated_stream_id
+                event for event in bodies if migrated_stream_id is not None and event.stream_id == migrated_stream_id
             ]
             first_done = (
                 request_seen
@@ -1029,10 +1019,7 @@ def assert_udp_loopback_aioquic_client_to_zttp_server(drop_first_server_datagram
                 and any(body.data == b"ok" for body in migrated_bodies)
                 and migrated_bodies[-1].stream_ended
             )
-            if (
-                first_done
-                and migrated_done
-            ):
+            if first_done and migrated_done:
                 return
 
         raise SystemExit(
@@ -1050,11 +1037,88 @@ def assert_udp_loopback_aioquic_client_to_zttp_server(drop_first_server_datagram
             migrated_client_sock.close()
 
 
+def assert_zttp_client_verifies_multiple_key_types(tmp: Path) -> None:
+    now = dt.datetime.now(dt.UTC)
+    ca_key = ec.generate_private_key(ec.SECP256R1())
+    ca_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Interop CA")])
+    ca_cert = (
+        x509.CertificateBuilder()
+        .subject_name(ca_name)
+        .issuer_name(ca_name)
+        .public_key(ca_key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - dt.timedelta(days=1))
+        .not_valid_after(now + dt.timedelta(days=1))
+        .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+        .sign(ca_key, hashes.SHA256())
+    )
+    ca_der = ca_cert.public_bytes(serialization.Encoding.DER)
+
+    keys = [
+        ("p256", ec.generate_private_key(ec.SECP256R1())),
+        ("p384", ec.generate_private_key(ec.SECP384R1())),
+        ("rsa2048", rsa.generate_private_key(public_exponent=65537, key_size=2048)),
+        ("ed25519", ed25519.Ed25519PrivateKey.generate()),
+    ]
+    for kind, leaf_key in keys:
+        leaf_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "localhost")])
+        leaf_cert = (
+            x509.CertificateBuilder()
+            .subject_name(leaf_name)
+            .issuer_name(ca_name)
+            .public_key(leaf_key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - dt.timedelta(days=1))
+            .not_valid_after(now + dt.timedelta(days=1))
+            .add_extension(x509.SubjectAlternativeName([x509.DNSName("localhost")]), critical=False)
+            .sign(ca_key, hashes.SHA256())
+        )
+        leaf_der = leaf_cert.public_bytes(serialization.Encoding.DER)
+        cert_file = tmp / f"{kind}_chain.pem"
+        key_file = tmp / f"{kind}_key.pem"
+        cert_file.write_bytes(
+            leaf_cert.public_bytes(serialization.Encoding.PEM) + ca_cert.public_bytes(serialization.Encoding.PEM)
+        )
+        key_file.write_bytes(
+            leaf_key.private_bytes(
+                serialization.Encoding.PEM,
+                serialization.PrivateFormat.PKCS8,
+                serialization.NoEncryption(),
+            )
+        )
+        server_config = QuicConfiguration(is_client=False, alpn_protocols=["h3"])
+        server_config.load_cert_chain(str(cert_file), str(key_file))
+
+        seen: list[tuple[list[bytes], bytes | None]] = []
+
+        def on_verify(chain: list[bytes], host: bytes | None) -> None:
+            seen.append((chain, host))
+
+        client = zttp.Connection(
+            zttp.CLIENT,
+            protocol=zttp.HTTP3,
+            server_name=b"localhost",
+            verify_certificate=on_verify,
+        )
+        initial = client.data_to_send()[0]
+        header = pull_quic_header(Buffer(data=initial), host_cid_length=None)
+        server = QuicConnection(
+            configuration=server_config,
+            original_destination_connection_id=header.destination_cid,
+        )
+        server.receive_datagram(initial, ("client", 1234), 0.0)
+        for datagram, _addr in server.datagrams_to_send(0.001):
+            client.receive_datagram(datagram, 1_000)
+        if not client.handshake_complete() or seen != [([leaf_der, ca_der], b"localhost")]:
+            raise SystemExit(f"zttp failed {kind} TLS verification handshake: seen={seen!r}")
+
+
 def main() -> None:
     with tempfile.TemporaryDirectory() as raw_tmp:
         tmp = Path(raw_tmp)
         if QUIC_BACKEND == "qh3":
             assert_zttp_client_to_aioquic_server(tmp)
+            assert_zttp_client_verifies_multiple_key_types(tmp)
             assert_aioquic_client_to_zttp_retry_endpoint()
             assert_aioquic_client_to_zttp_server()
             assert_udp_loopback_zttp_client_to_aioquic_server(tmp, drop_first_server_datagram=True)
@@ -1067,6 +1131,7 @@ def main() -> None:
             return
 
         assert_zttp_client_to_aioquic_server(tmp)
+        assert_zttp_client_verifies_multiple_key_types(tmp)
         assert_aioquic_client_to_zttp_retry_endpoint()
         assert_aioquic_client_to_zttp_server()
         assert_udp_loopback_zttp_client_to_aioquic_server(tmp, drop_first_server_datagram=True)
